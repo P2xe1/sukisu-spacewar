@@ -28,46 +28,19 @@ jobs:
           sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
             zip unzip cpio rsync python3 python3-pip curl git
 
-      - name: Cache clang toolchain
-        uses: actions/cache@v4
-        with:
-          path: ~/tc
-          key: clang-r596125-aosp-v1
-      - name: Toolchain (AOSP clang r596125)
+      - name: Toolchain (system clang-18 + lld-18, fast path)
         run: |
-          mkdir -p "$HOME/tc"
-          if [ -x "$HOME/tc/bin/clang" ] || [ -x "$HOME/tc"/clang-r*/bin/clang ]; then
-            echo "toolchain already cached"
-          else
-            ok=0
-            for attempt in 1 2 3 4; do
-              rm -f /tmp/clang.tgz
-              if curl -fL --retry 3 --retry-all-errors --connect-timeout 20 -o /tmp/clang.tgz "$CLANG_URL"; then
-                SZ=$(stat -c%s /tmp/clang.tgz || echo 0)
-                echo "downloaded $SZ bytes (attempt $attempt)"
-                if [ "$SZ" -gt 200000000 ]; then
-                  if tar -xzf /tmp/clang.tgz -C "$HOME/tc"; then ok=1; break; fi
-                fi
-              fi
-              echo "attempt $attempt failed, retrying"; rm -rf "$HOME/tc"; mkdir -p "$HOME/tc"; sleep 5
-            done
-            [ "$ok" = "1" ] || { echo "toolchain download failed after retries"; exit 1; }
-          fi
-          echo "--- top level ---"; ls "$HOME/tc" | head
-          CLANG=$(find "$HOME/tc" -type f -name clang -perm -u+x | head -1)
-          echo "clang: $CLANG"
-          test -n "$CLANG"
-          BIN=$(dirname "$CLANG")
-          echo "bin dir: $BIN"
-          if [ ! -x "$BIN/ld.lld" ]; then
-            sudo apt-get install -y -qq lld || sudo apt-get install -y -qq lld-18 lld-19
-            LLDSYS=$(command -v ld.lld-19 || command -v ld.lld-18 || command -v ld.lld)
-            echo "using system lld: $LLDSYS"
-            ln -sf "$LLDSYS" "$BIN/ld.lld"
-          fi
-          "$BIN/clang" --version | head -1
-          "$BIN/ld.lld" --version | head -1
-          echo "$BIN" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18 libclang-18-dev 2>/dev/null || \
+          sudo apt-get install -y -qq clang lld llvm
+          mkdir -p "$HOME/tc/bin"
+          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
+            src=$(command -v "${t}-18" || command -v "$t")
+            [ -n "$src" ] && ln -sf "$src" "$HOME/tc/bin/$t"
+          done
+          "$HOME/tc/bin/clang" --version | head -2
+          "$HOME/tc/bin/ld.lld" --version | head -1
+          echo "$HOME/tc/bin" >> "$GITHUB_PATH"
 
       - name: Integrate SukiSU-Ultra (main branch = kprobe hooks)
         working-directory: kernel
