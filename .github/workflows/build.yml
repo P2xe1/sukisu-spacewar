@@ -70,9 +70,14 @@ jobs:
 
       - name: Add swap (防 ThinLTO 链接 OOM)
         run: |
-          sudo fallocate -l 12G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288
-          sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
-          free -h
+          if swapon --show | grep -q .; then
+            echo "swap already present"; free -h
+          else
+            SW="/home/runner/extraswap"
+            sudo fallocate -l 12G "$SW" || sudo dd if=/dev/zero of="$SW" bs=1M count=12288
+            sudo chmod 600 "$SW" && sudo mkswap "$SW" && sudo swapon "$SW"
+            free -h
+          fi
 
       - name: Build kernel
         working-directory: kernel
@@ -98,3 +103,4 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
