@@ -47,7 +47,7 @@ jobs:
       - name: Toolchain (AOSP clang r596125, 与官方内核一致)
         run: |
           mkdir -p "$HOME/clang"
-          curl -LSs "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r596125.tar.gz" \
+          curl -LSs --retry 3 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz" \
             | tar -xz -C "$HOME/clang" --strip-components=1
           "$HOME/clang/bin/clang" --version | head -1
           echo "$HOME/clang/bin" >> "$GITHUB_PATH"
@@ -76,3 +76,4 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
