@@ -7,6 +7,7 @@ env:
   KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
   KERNEL_SHA: 2d57aeab5000ae03b666b7eedd3e841f8519574f   # 与手机上 5.4.302-qgki-g2d57aeab5000 完全一致的提交
   DEFCONFIG: vendor/lahaina-qgki_defconfig
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
 
 jobs:
   build:
@@ -19,13 +20,34 @@ jobs:
           cd kernel
           git checkout "${KERNEL_SHA}"
           git log -1 --format='%H %ad %s'
-          grep -E 'CONFIG_LOCALVERSION' arch/arm64/configs/${DEFCONFIG}
+          grep -E 'CONFIG_LOCALVERSION' "arch/arm64/configs/${DEFCONFIG}"
 
       - name: Build dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
             zip unzip cpio rsync python3 python3-pip curl git
+
+      - name: Toolchain (AOSP clang r596125)
+        run: |
+          mkdir -p "$HOME/tc"
+          curl -LSs --retry 3 "$CLANG_URL" | tar -xz -C "$HOME/tc"
+          echo "--- top level ---"; ls "$HOME/tc" | head
+          CLANG=$(find "$HOME/tc" -type f -name clang -perm -u+x | head -1)
+          echo "clang: $CLANG"
+          test -n "$CLANG"
+          BIN=$(dirname "$CLANG")
+          echo "bin dir: $BIN"
+          ls "$BIN" | grep -E '^(clang|ld\.lld|llvm-ar|llvm-strip)' | head -10
+          if [ ! -x "$BIN/ld.lld" ]; then
+            sudo apt-get install -y -qq lld || sudo apt-get install -y -qq lld-18 lld-19
+            LLDSYS=$(command -v ld.lld-19 || command -v ld.lld-18 || command -v ld.lld)
+            echo "using system lld: $LLDSYS"
+            ln -sf "$LLDSYS" "$BIN/ld.lld"
+          fi
+          "$BIN/clang" --version | head -1
+          "$BIN/ld.lld" --version | head -1
+          echo "$BIN" >> "$GITHUB_PATH"
 
       - name: Integrate SukiSU-Ultra (main branch = kprobe hooks)
         working-directory: kernel
@@ -42,20 +64,12 @@ jobs:
             -e KSU -e KSU_MANUAL_SU -e KALLSYMS -e KALLSYMS_ALL -e KPROBES -e KPROBE_EVENTS \
             -d KSU_DEBUG -d KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY
           make -s ARCH=arm64 O=out olddefconfig
-          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES)=' out/.config
-
-      - name: Toolchain (AOSP clang r596125, 与官方内核一致)
-        run: |
-          mkdir -p "$HOME/clang"
-          curl -LSs --retry 3 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz" \
-            | tar -xz -C "$HOME/clang" --strip-components=1
-          "$HOME/clang/bin/clang" --version | head -1
-          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES)' out/.config
 
       - name: Build kernel
         working-directory: kernel
         run: |
-          export PATH="$HOME/clang/bin:$PATH"
+          clang --version | head -1
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             HOSTCC=gcc HOSTCXX=g++
@@ -65,9 +79,9 @@ jobs:
       - name: Verify vermagic matches device
         working-directory: kernel
         run: |
-          VM=$(strings out/arch/arm64/boot/Image | grep -m1 -oE '5\.4\.302-qgki-g[0-9a-f]+')
+          VM=$(strings out/arch/arm64/boot/Image | grep -m1 -oE '5\.4\.302-qgki-g[0-9a-f]+' || true)
           echo "vermagic=$VM"
-          test "$VM" = "5.4.302-qgki-g2d57aeab5000" && echo "MATCH OK" || (echo "MISMATCH"; exit 1)
+          test "$VM" = "5.4.302-qgki-g2d57aeab5000"
 
       - name: Upload Image
         uses: actions/upload-artifact@v4
@@ -76,4 +90,3 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
-
