@@ -115,11 +115,11 @@ jobs:
       - name: Add linux/pgtable.h shim (5.4 kernel lacks this header)
         working-directory: kernel
         run: |
-          if [ ! -f include/linux/pgtable.h ]; then
-            printf '#ifndef _LINUX_PGTABLE_H_SHIM\n#define _LINUX_PGTABLE_H_SHIM\n#include <asm/pgtable.h>\n#endif\n' > include/linux/pgtable.h
-            echo "shim written"
-          fi
-          ls -l include/linux/pgtable.h
+          mk() { f=$1; guard=$2; inc=$3; if [ ! -f "$f" ]; then printf "#ifndef $guard\n#define $guard\n#include <$inc>\n#endif\n" > "$f"; echo "shim: $f -> $inc"; fi; }
+          mk include/linux/pgtable.h   _LINUX_PGTABLE_H_SHIM   asm/pgtable.h
+          mk include/linux/minmax.h    _LINUX_MINMAX_H_SHIM    linux/kernel.h
+          mk include/linux/cleanup.h   _LINUX_CLEANUP_H_SHIM   linux/compiler.h
+          ls -l include/linux/pgtable.h include/linux/minmax.h
 
       - name: Disable SukiSU features that need kernel >5.4
         working-directory: kernel
@@ -164,6 +164,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
