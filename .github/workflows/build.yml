@@ -62,9 +62,17 @@ jobs:
           make -s ARCH=arm64 O=out "${DEFCONFIG}"
           ./scripts/config --file out/.config \
             -e KSU -e KSU_MANUAL_SU -e KALLSYMS -e KALLSYMS_ALL -e KPROBES -e KPROBE_EVENTS \
-            -d KSU_DEBUG -d KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY
+            -d KSU_DEBUG -d KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
+            -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE \
+            -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED
           make -s ARCH=arm64 O=out olddefconfig
-          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES)' out/.config
+          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES|LTO|DEBUG_INFO)' out/.config
+
+      - name: Add swap (防 ThinLTO 链接 OOM)
+        run: |
+          sudo fallocate -l 12G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288
+          sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+          free -h
 
       - name: Build kernel
         working-directory: kernel
