@@ -114,6 +114,8 @@ jobs:
         working-directory: kernel
         run: |
           sed -i 's|^kernelsu-objs += extension/cpu_spoof.o|# &|' drivers/kernelsu/Kbuild
+          sed -i 's|^kernelsu-objs += selinux/sepolicy.o|# &|' drivers/kernelsu/Kbuild
+          grep -n 'selinux/' drivers/kernelsu/Kbuild || true
           grep -n 'cpu_spoof\|kernelsu-objs +=' drivers/kernelsu/Kbuild | head -30
       - name: Pre-check kernelsu objects (fail fast)
         working-directory: kernel
@@ -150,6 +152,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
