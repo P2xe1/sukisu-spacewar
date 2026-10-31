@@ -39,7 +39,19 @@ jobs:
           if [ -x "$HOME/tc/bin/clang" ] || [ -x "$HOME/tc"/clang-r*/bin/clang ]; then
             echo "toolchain already cached"
           else
-            curl -LSs --retry 3 "$CLANG_URL" | tar -xz -C "$HOME/tc"
+            ok=0
+            for attempt in 1 2 3 4; do
+              rm -f /tmp/clang.tgz
+              if curl -fL --retry 3 --retry-all-errors --connect-timeout 20 -o /tmp/clang.tgz "$CLANG_URL"; then
+                SZ=$(stat -c%s /tmp/clang.tgz || echo 0)
+                echo "downloaded $SZ bytes (attempt $attempt)"
+                if [ "$SZ" -gt 200000000 ]; then
+                  if tar -xzf /tmp/clang.tgz -C "$HOME/tc"; then ok=1; break; fi
+                fi
+              fi
+              echo "attempt $attempt failed, retrying"; rm -rf "$HOME/tc"; mkdir -p "$HOME/tc"; sleep 5
+            done
+            [ "$ok" = "1" ] || { echo "toolchain download failed after retries"; exit 1; }
           fi
           echo "--- top level ---"; ls "$HOME/tc" | head
           CLANG=$(find "$HOME/tc" -type f -name clang -perm -u+x | head -1)
@@ -47,7 +59,6 @@ jobs:
           test -n "$CLANG"
           BIN=$(dirname "$CLANG")
           echo "bin dir: $BIN"
-          ls "$BIN" | grep -E '^(clang|ld\.lld|llvm-ar|llvm-strip)' | head -10
           if [ ! -x "$BIN/ld.lld" ]; then
             sudo apt-get install -y -qq lld || sudo apt-get install -y -qq lld-18 lld-19
             LLDSYS=$(command -v ld.lld-19 || command -v ld.lld-18 || command -v ld.lld)
