@@ -101,6 +101,13 @@ jobs:
           fi
           ls -l include/linux/pgtable.h
 
+      - name: Pre-check kernelsu objects (fail fast)
+        working-directory: kernel
+        run: |
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            KCFLAGS="-DTWA_RESUME=1 -DTWA_NOWAIT=2 -include linux/sched/task.h" \
+            drivers/kernelsu/
       - name: Build kernel
         working-directory: kernel
         run: |
@@ -126,6 +133,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
