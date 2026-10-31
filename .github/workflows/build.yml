@@ -92,6 +92,15 @@ jobs:
           sed -i 's|^obj-$(CONFIG_TOUCHSCREEN_SYNAPTICS_DSX).*|# &|' drivers/input/touchscreen/Makefile
           grep -n synaptics drivers/input/touchscreen/Makefile || true
 
+      - name: Add linux/pgtable.h shim (5.4 kernel lacks this header)
+        working-directory: kernel
+        run: |
+          if [ ! -f include/linux/pgtable.h ]; then
+            printf '#ifndef _LINUX_PGTABLE_H_SHIM\n#define _LINUX_PGTABLE_H_SHIM\n#include <asm/pgtable.h>\n#endif\n' > include/linux/pgtable.h
+            echo "shim written"
+          fi
+          ls -l include/linux/pgtable.h
+
       - name: Build kernel
         working-directory: kernel
         run: |
