@@ -107,7 +107,8 @@ jobs:
           clang --version | head -1
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            HOSTCC=gcc HOSTCXX=g++
+            HOSTCC=gcc HOSTCXX=g++ \
+            KCFLAGS="-DTWA_RESUME=1 -DTWA_NOWAIT=2 -include linux/sched/task.h"
           ls -l out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m3 -E '5\.4\.302-qgki' || true
 
@@ -125,6 +126,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
