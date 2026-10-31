@@ -89,7 +89,7 @@ jobs:
       - name: Drop synaptics_dsx from build (clang 22 SIGABRT on this driver)
         working-directory: kernel
         run: |
-          sed -i 's|^obj-\.*|# &|' drivers/input/touchscreen/Makefile
+          sed -i 's|^obj-$(CONFIG_TOUCHSCREEN_SYNAPTICS_DSX).*|# &|' drivers/input/touchscreen/Makefile
           grep -n synaptics drivers/input/touchscreen/Makefile || true
 
       - name: Build kernel
