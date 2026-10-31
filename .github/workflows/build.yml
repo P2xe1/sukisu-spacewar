@@ -113,9 +113,10 @@ jobs:
       - name: Disable SukiSU features that need kernel >5.4
         working-directory: kernel
         run: |
-          sed -i 's|^kernelsu-objs += extension/cpu_spoof.o|# &|' drivers/kernelsu/Kbuild
-          sed -i 's|^kernelsu-objs += selinux/sepolicy.o|# &|' drivers/kernelsu/Kbuild
-          grep -n 'selinux/' drivers/kernelsu/Kbuild || true
+          for obj in extension/cpu_spoof.o selinux/selinux.o selinux/rules.o selinux/sepolicy.o feature/selinux_hide.o feature/avc_spoof.o; do
+            sed -i "s|^kernelsu-objs += ${obj}|# &|" drivers/kernelsu/Kbuild
+          done
+          grep -n 'selinux/\|cpu_spoof\|avc_spoof' drivers/kernelsu/Kbuild || true
           grep -n 'cpu_spoof\|kernelsu-objs +=' drivers/kernelsu/Kbuild | head -30
       - name: Pre-check kernelsu objects (fail fast)
         working-directory: kernel
@@ -152,6 +153,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
