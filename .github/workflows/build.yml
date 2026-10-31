@@ -62,7 +62,7 @@ jobs:
           make -s ARCH=arm64 O=out "${DEFCONFIG}"
           ./scripts/config --file out/.config \
             -e KSU -e KSU_MANUAL_SU -e KALLSYMS -e KALLSYMS_ALL -e KPROBES -e KPROBE_EVENTS \
-            -d KSU_DEBUG -d KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
+            -d KSU_DEBUG -e KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
             -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE \
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
             -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE \
@@ -125,6 +125,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
