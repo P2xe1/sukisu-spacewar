@@ -65,7 +65,7 @@ jobs:
             -d KSU_DEBUG -d KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
             -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE \
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
-            -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE \
+            -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE \
             -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_SPI
           make -s ARCH=arm64 O=out olddefconfig
           grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES|LTO|DEBUG_INFO)' out/.config
@@ -86,6 +86,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           sudo apt-get clean
           df -h /
+      - name: Drop synaptics_dsx from build (clang 22 SIGABRT on this driver)
+        working-directory: kernel
+        run: |
+          sed -i 's|^obj-\.*|# &|' drivers/input/touchscreen/Makefile
+          grep -n synaptics drivers/input/touchscreen/Makefile || true
 
       - name: Build kernel
         working-directory: kernel
@@ -111,6 +116,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
