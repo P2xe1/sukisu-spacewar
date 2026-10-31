@@ -78,6 +78,12 @@ jobs:
             sudo chmod 600 "$SW" && sudo mkswap "$SW" && sudo swapon "$SW"
             free -h
           fi
+      - name: Free runner disk (clang SIGABRT 134 = 磁盘写满)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          sudo apt-get clean
+          df -h /
 
       - name: Build kernel
         working-directory: kernel
@@ -103,4 +109,5 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
