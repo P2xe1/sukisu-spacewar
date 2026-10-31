@@ -101,6 +101,11 @@ jobs:
           fi
           ls -l include/linux/pgtable.h
 
+      - name: Disable SukiSU features that need kernel >5.4
+        working-directory: kernel
+        run: |
+          sed -i 's|^kernelsu-objs += extension/cpu_spoof.o|# &|' drivers/kernelsu/Kbuild
+          grep -n 'cpu_spoof\|kernelsu-objs +=' drivers/kernelsu/Kbuild | head -30
       - name: Pre-check kernelsu objects (fail fast)
         working-directory: kernel
         run: |
@@ -136,6 +141,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
