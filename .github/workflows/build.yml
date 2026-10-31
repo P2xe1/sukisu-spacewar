@@ -28,10 +28,19 @@ jobs:
           sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
             zip unzip cpio rsync python3 python3-pip curl git
 
+      - name: Cache clang toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/tc
+          key: clang-r596125-aosp-v1
       - name: Toolchain (AOSP clang r596125)
         run: |
           mkdir -p "$HOME/tc"
-          curl -LSs --retry 3 "$CLANG_URL" | tar -xz -C "$HOME/tc"
+          if [ -x "$HOME/tc/bin/clang" ] || [ -x "$HOME/tc"/clang-r*/bin/clang ]; then
+            echo "toolchain already cached"
+          else
+            curl -LSs --retry 3 "$CLANG_URL" | tar -xz -C "$HOME/tc"
+          fi
           echo "--- top level ---"; ls "$HOME/tc" | head
           CLANG=$(find "$HOME/tc" -type f -name clang -perm -u+x | head -1)
           echo "clang: $CLANG"
