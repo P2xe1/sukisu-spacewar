@@ -7,6 +7,8 @@ env:
   KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
   KERNEL_SHA: 2d57aeab5000ae03b666b7eedd3e841f8519574f   # 与手机上 5.4.302-qgki-g2d57aeab5000 完全一致的提交
   DEFCONFIG: vendor/lahaina-qgki_defconfig
+  KERNEL_LOCALVERSION: "-qgki-g2d57aeab5000"
+  KERNEL_RELEASE: "5.4.302-qgki-g2d57aeab5000"
   CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
 
 jobs:
@@ -76,13 +78,16 @@ jobs:
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
             -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE \
             -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_SPI \
-            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-qgki-g2d57aeab5000" \
+            -d LOCALVERSION_AUTO --set-str LOCALVERSION "${KERNEL_LOCALVERSION}" \
             -d LLVM_POLLY
           # LLVM_POLLY 必须关：clang-22 的 Polly pass 在本树上 ICE
           #   Assertion "!is_error()" failed (isl-noexceptions.h:78) in IslScheduleOptimizerPass
           #   udp_tunnel_nic.c / qcacld reg_build_chan_list.c 卒 → exit 134
           # 纯代码生成优化，关掉不影响 ABI（导出符号/CRC/vermagic 均不变）。
           make -s ARCH=arm64 O=out olddefconfig
+          REL=$(make -s ARCH=arm64 O=out LOCALVERSION="${KERNEL_LOCALVERSION}" kernelrelease)
+          echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
+          [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::kernelrelease=$REL ≠ ${KERNEL_RELEASE}"; exit 1; }
           echo "--- ABI 关键项 ---"
           grep -E '^CONFIG_(LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_FORCE_LOAD|MODULE_SIG|EFI|LOCALVERSION)' out/.config || true
           grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES)' out/.config || true
@@ -121,9 +126,9 @@ jobs:
       - name: Build kernel
         working-directory: kernel
         run: |
-          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 prepare
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 LOCALVERSION="${KERNEL_LOCALVERSION}" prepare
           clang --version | head -1
-          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 LOCALVERSION="${KERNEL_LOCALVERSION}" \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             HOSTCC=gcc HOSTCXX=g++
           ls -l out/arch/arm64/boot/Image
@@ -134,7 +139,7 @@ jobs:
         run: |
           set -euo pipefail
           IMG=out/arch/arm64/boot/Image
-          EXPECT=5.4.302-qgki-g2d57aeab5000
+          EXPECT="${KERNEL_RELEASE}"
           REL=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)
           echo "UTS_RELEASE=$REL"
           [ "$REL" = "$EXPECT" ] || { echo "::error::UTS_RELEASE 不等于 stock：vendor .ko 会全部拒载"; exit 1; }
