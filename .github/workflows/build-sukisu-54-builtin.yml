@@ -102,7 +102,13 @@ jobs:
           BRANCH=$(git -C KernelSU rev-parse --abbrev-ref HEAD)
           echo "KernelSU HEAD=$ACTUAL branch=$BRANCH"
           [ "$ACTUAL" = "${KSU_COMMIT}" ] || { echo "::error::KernelSU 不在钉死的 commit ${KSU_COMMIT} 上（实际 $ACTUAL）"; exit 1; }
-          [ "$BRANCH" = "${KSU_BRANCH}" ] || { echo "::error::KernelSU 分支不是 ${KSU_BRANCH}（实际 $BRANCH）"; exit 1; }
+          # 钉死 commit 时 checkout 出来是 detached HEAD，分支名会显示为 HEAD；此时只校验 SHA，
+          # 非 detached 时才要求分支名等于 KSU_BRANCH。
+          if [ "$BRANCH" != "HEAD" ]; then
+            [ "$BRANCH" = "${KSU_BRANCH}" ] || { echo "::error::KernelSU 分支不是 ${KSU_BRANCH}（实际 $BRANCH）"; exit 1; }
+          else
+            echo "detached HEAD（按 commit 钉死），分支校验跳过"
+          fi
           ls drivers/kernelsu | head
           grep -n kernelsu drivers/Makefile
 
