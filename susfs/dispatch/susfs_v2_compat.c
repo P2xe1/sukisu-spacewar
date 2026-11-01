@@ -36,6 +36,7 @@
 #include <linux/namei.h>
 #include <linux/dcache.h>
 #include <linux/fs.h>
+#include <linux/workqueue.h>
 
 #include <linux/susfs.h>
 
@@ -391,5 +392,25 @@ void susfs_set_current_proc_umounted(void) { }
 void susfs_set_current_proc_umounted_for_zygote_next(void) { }
 void susfs_parse_priority_app_strings(void) { }
 void susfs_start_sdcard_monitor_fn(void) { }
+
+/* ---------------- sepolicy 侧隐藏：v2.x 才有，5.4 后端不做，空实现保链接 ---------------- */
+int susfs_add_sus_type(const char *secctx, u32 type_value)
+{
+	return 0;
+}
+
+int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u16 type, u32 orig_avd_allowed)
+{
+	return 0;
+}
+
+/*
+ * lsm_hook.c 里 work_pending()/schedule_work() 都用到这个 work_struct。
+ * 必须给一个**初始化过**的 work，否则 schedule_work 会跳到 NULL 函数指针。
+ */
+static void susfs_extra_work_noop(struct work_struct *work) { }
+
+struct work_struct susfs_extra_works =
+	__WORK_INITIALIZER(susfs_extra_works, susfs_extra_work_noop);
 
 #endif /* CONFIG_KSU_SUSFS */
