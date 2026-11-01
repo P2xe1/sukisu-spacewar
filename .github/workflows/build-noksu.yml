@@ -100,6 +100,15 @@ jobs:
           REL=$(make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 kernelrelease)
           echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
           [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::kernelrelease=$REL ≠ ${KERNEL_RELEASE}"; exit 1; }
+          # 早失败闸门：LTO / CFI / SCS 必须在 Kconfig 阶段就保住。
+          # 历史坑：make defconfig 不带 LLVM=1 时 Kconfig 按 gcc 判定 → CC_IS_CLANG=n
+          #        → LTO_CLANG 不可选 → LTO_NONE=y、CFI/SCS 一起消失（run 41270710133 实证）。
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y CONFIG_MODVERSIONS=y; do
+            grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv（Kconfig 是否未按 clang 判定？）"; exit 1; }
+          done
+          if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
+          if grep -qx 'CONFIG_CC_IS_GCC=y' out/.config; then echo "::error::CC_IS_GCC=y"; exit 1; fi
+          echo "LTO/CFI/SCS 在 config 阶段已确认保留"
           echo "--- ABI 关键项 ---"
           grep -E '^CONFIG_(LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_FORCE_LOAD|MODULE_SIG|EFI|LOCALVERSION)' out/.config || true
           grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES)' out/.config || true
