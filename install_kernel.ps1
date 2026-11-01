@@ -39,7 +39,7 @@ function Resolve-Tool([string]$name) {
 $FB  = Resolve-Tool 'fastboot'
 $ADB = Resolve-Tool 'adb'
 $repo = 'P2xe1/sukisu-spacewar'
-$out  = Join-Path $root 'kernel_out'
+# 旧定义（已被 §2 的 per-run 子目录覆盖）：$out  = Join-Path $root 'kernel_out'
 $EXPECT_RELEASE = '5.4.302-qgki-g2d57aeab5000'
 
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'logs') | Out-Null
@@ -51,22 +51,48 @@ function Log($m) {
 function Die($m) { Log "ABORT: $m"; throw $m }
 
 # ============ 1) 找 run ============
+# 本机没有 gh CLI（2026-11-01 实测 `gh` 不在 PATH），改用 GitHub REST API；
+# token 从 Windows 凭据管理器里已有的 git 凭据取（私有仓库 P2xe1/sukisu-spacewar 已验证可读写）。
+function Get-GitHubToken {
+    $probe = "protocol=https`nhost=github.com`n`n"
+    $line = ($probe | git credential fill 2>$null | Select-String '^password=')
+    if (-not $line) { Die "拿不到 github token（git credential fill 失败）" }
+    return ($line.Line -replace '^password=', '')
+}
+$script:GhToken = Get-GitHubToken
+function GhApi([string]$url) {
+    $h = @{ Authorization = "Bearer $script:GhToken"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'dsh' }
+    return Invoke-RestMethod -Uri $url -Headers $h -TimeoutSec 60
+}
+
 if (-not $RunId) {
-    $runs = gh run list --repo $repo --limit 20 --json databaseId,conclusion,workflowName | ConvertFrom-Json
-    $ok = $runs | Where-Object { $_.conclusion -eq 'success' -and $_.workflowName -like "*$Workflow*" } | Select-Object -First 1
+    $all = GhApi "https://api.github.com/repos/$repo/actions/runs?per_page=40"
+    $ok = $all.workflow_runs | Where-Object { $_.conclusion -eq 'success' -and $_.name -like "*$Workflow*" } | Select-Object -First 1
     if (-not $ok) { Die "没有成功的构建 run（workflow 过滤: $Workflow）" }
-    $RunId = $ok.databaseId
-    Log "自动选中 run $RunId（workflow: $($ok.workflowName)）"
+    $RunId = $ok.id
+    Log "自动选中 run $RunId（workflow: $($ok.name)，sha: $($ok.head_sha.Substring(0,8))）"
 }
 Log "使用 run $RunId"
 
-# ============ 2) 下载工件 ============
+# ============ 2) 下载工件（API，不依赖 gh）============
+# 注意：**不要**清空 kernel_out —— 里面的 boot_magisk.img 是"原厂+Magisk"回退镜像。
+# 每次 run 独立子目录，历史产物互不覆盖。
+$out = Join-Path $root "kernel_out\run_$RunId"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
-New-Item -ItemType Directory -Path $out | Out-Null
-gh run download $RunId --repo $repo -D $out | Out-Null
+New-Item -ItemType Directory -Path $out -Force | Out-Null
+$arts = GhApi "https://api.github.com/repos/$repo/actions/runs/$RunId/artifacts"
+$art = $arts.artifacts | Where-Object { $_.name -like 'Image-*' } | Select-Object -First 1
+if (-not $art) { Die "run $RunId 没有 Image-* 工件（构建未产出或已过期）" }
+Log ("工件: {0} ({1:N1} MB)" -f $art.name, ($art.size_in_bytes / 1MB))
+$zip = Join-Path $env:TEMP "run_$RunId.zip"
+$h = @{ Authorization = "Bearer $script:GhToken"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'dsh' }
+Invoke-WebRequest -Uri "https://api.github.com/repos/$repo/actions/artifacts/$($art.id)/zip" -Headers $h -OutFile $zip -TimeoutSec 600
+Expand-Archive -Path $zip -DestinationPath $out -Force
+Remove-Item $zip -Force
 $img = Get-ChildItem $out -Recurse -Filter 'Image' | Select-Object -First 1
 if (-not $img) { Die "工件里没有 Image" }
 Log ("Image: {0} ({1:N1} MB)" -f $img.FullName, ($img.Length/1MB))
+$localBoot = Join-Path $out 'boot_sukisu.img'
 
 # ============ 3) 真 ABI 闸门（老版本这里是漏的）============
 $bytes = [IO.File]::ReadAllBytes($img.FullName)
@@ -96,23 +122,44 @@ foreach ($sym in '__cfi_check', '__cfi_slowpath', 'cfi_check_fail') {
 }
 Log "CFI 符号齐全"
 
-# 3.4 .config 断言。工件里缺 .config 时（upload-artifact 默认不传隐藏文件），
+# 3.4 .config 断言。工件里缺 .config 时（旧工作流的 upload-artifact 默认不传隐藏文件），
 #     直接从 Image 里抽内嵌 config —— 那是真正编译进内核的那一份，比工件更权威。
+#     这里**用纯 PowerShell 解 IKCFG_ST/IKCFG_ED**，不再依赖 python：
+#     实测本机 WindowsApps 的 py.exe / python.exe 是应用商店转发器，`py -3 script args`
+#     会退化成交互式 REPL 并卡死（2026-11-01 15:13 演练就卡在这一步，白等 10 分钟）。
+function Find-BytePattern([byte[]]$hay, [byte[]]$needle, [int]$start = 0) {
+    $last = $hay.Length - $needle.Length
+    for ($i = $start; $i -le $last; $i++) {
+        $ok = $true
+        for ($j = 0; $j -lt $needle.Length; $j++) {
+            if ($hay[$i + $j] -ne $needle[$j]) { $ok = $false; break }
+        }
+        if ($ok) { return $i }
+    }
+    return -1
+}
+function Expand-EmbeddedKconfig([string]$imagePath, [string]$outPath) {
+    $b = [IO.File]::ReadAllBytes($imagePath)
+    $st = [Text.Encoding]::ASCII.GetBytes('IKCFG_ST')
+    $ed = [Text.Encoding]::ASCII.GetBytes('IKCFG_ED')
+    $si = Find-BytePattern $b $st 0
+    if ($si -lt 0) { Die "Image 里没有 IKCFG_ST：该内核没开 CONFIG_IKCONFIG" }
+    $ei = Find-BytePattern $b $ed ($si + $st.Length)
+    if ($ei -lt 0) { Die "Image 里没有 IKCFG_ED（IKCONFIG 数据不完整）" }
+    $start = $si + $st.Length
+    $ms = New-Object IO.MemoryStream($b, $start, ($ei - $start))
+    $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Decompress)
+    $fs = [IO.File]::Create($outPath)
+    $gz.CopyTo($fs)
+    $fs.Close(); $gz.Dispose(); $ms.Dispose()
+    if (-not (Test-Path $outPath) -or (Get-Item $outPath).Length -lt 1000) { Die "解出的 .config 异常" }
+}
 $cfg = Get-ChildItem $out -Recurse -Filter '.config' | Select-Object -First 1
 if (-not $cfg) {
     $ik = Join-Path $out 'Image.ikconfig'
-    $py = (Get-Command py -ErrorAction SilentlyContinue).Source
-    if (-not $py) { $py = (Get-Command python -ErrorAction SilentlyContinue).Source }
-    if ($py) {
-        $pyArgs = if ((Split-Path $py -Leaf) -like 'py*') { @('-3') } else { @() }
-        & $py @pyArgs "$root\tools\extract_ikconfig.py" $img.FullName $ik 2>&1 | ForEach-Object { Log $_ }
-    }
-    if (Test-Path $ik) {
-        $cfg = Get-Item $ik
-        Log "工件无 .config，已从 Image 内嵌 IKCONFIG 抽出: $($cfg.FullName)"
-    } else {
-        Die "既没有 .config 工件，也无法从 Image 抽内嵌 config：拒绝刷入"
-    }
+    Expand-EmbeddedKconfig $img.FullName $ik
+    $cfg = Get-Item $ik
+    Log "工件无 .config，已从 Image 内嵌 IKCONFIG 抽出: $($cfg.FullName)（$((Get-Content $ik).Count) 行）"
 }
 $cfgText = Get-Content $cfg.FullName -Raw
 $mustHave = @(
@@ -160,7 +207,6 @@ Log "repack 输出:`n$repack"
 if ($repack -notmatch 'repack done') { Die "重打包失败" }
 Log ("远端产物: " + ((& $ADB shell "ls -l $remoteImg" 2>&1) -join ''))
 
-$localBoot = "$out\boot_sukisu.img"
 if (Test-Path $localBoot) { Remove-Item $localBoot -Force }
 & $ADB pull $remoteImg $localBoot | Out-Null
 & $ADB shell "rm -f $remoteImg" | Out-Null

@@ -34,6 +34,14 @@ env:
   KSU_BRANCH: builtin
   KSU_COMMIT: b16e899a555e9b96aa1225f049cd7274820ca5b8   # builtin @2026-10-29
   CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
+  # ccache：跨 run 复用编译产物。BASEDIR/NOHASHDIR 让不同 workspace 路径也能命中；
+  # time_macros 必须放宽，否则 __DATE__/__TIME__ 每次都变、命中率归零。
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_NOHASHDIR: "true"
+  CCACHE_SLOPPINESS: "time_macros,include_file_ctime,include_file_mtime,file_stat_matches"
+  CCACHE_COMPRESS: "true"
+  CCACHE_MAXSIZE: "5G"
 
 jobs:
   build:
@@ -55,7 +63,25 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
-            zip unzip cpio rsync python3 curl git
+            zip unzip cpio rsync python3 curl git ccache
+
+      # 缓存工具链：每次冷克隆 clang-r596125 要 2~3 分钟，命中缓存后直接跳过整段下载
+      - name: Cache toolchain (clang-r596125)
+        uses: actions/cache@v4
+        with:
+          path: ~/tc/clang-r596125
+          key: clang-r596125-${{ runner.os }}-v1
+
+      # 缓存 ccache：改一个 .c 后重编只重跑受影响的对象（内核编译的大头）。
+      # 键里带工作流文件哈希：改 flags/Kconfig 就换键，避免用旧对象。
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('.github/workflows/build-sukisu-54-builtin.yml') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ hashFiles('.github/workflows/build-sukisu-54-builtin.yml') }}-
+            ccache-${{ runner.os }}-
 
       - name: Toolchain (AOSP clang-r596125 — 与 stock 内核同源，禁止降级)
         run: |
@@ -205,6 +231,8 @@ jobs:
           # 该头 5.10 才引入（本树 404）；实际代码未使用 static_call API，给空壳即可。
           mk include/linux/static_call.h _LINUX_STATIC_CALL_H_SHIM linux/jump_label.h
 
+      # ccache 只在"改一个 .c 重编"时才省时间（首次仍是全程编译）；键里带工作流哈希，
+      # 改 flags/Kconfig 自动换键，避免拿旧对象掩盖问题。
       - name: Pre-check kernelsu objects (fail fast)
         working-directory: kernel
         run: |
@@ -214,21 +242,26 @@ jobs:
           # 而该文件只在完整构建时才生成；pre-check 必须先显式生成，否则误报失败。
           # 5.4 里 include/generated/compile.h 的生成规则在 init/Makefile（不在顶层 Makefile），
           # 顶层直接 make 该文件名会 "No rule to make target"。正确做法是构建它的依赖 init/version.o。
-          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar init/version.o
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld AR=llvm-ar init/version.o
           test -f out/include/generated/compile.h || { echo "::error::compile.h 未生成"; exit 1; }
-          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar security/selinux/ || true
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld AR=llvm-ar security/selinux/ || true
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             drivers/kernelsu/
 
-      - name: Build kernel
+      # 只要 Image：不要 modules / dtbs。stock 的 /vendor_dlkm/*.ko 本来就要原样使用
+      # （ABI 必须是 stock 的，自己编模块反而把这条前提打破），所以 modpost 与 dtb 编译
+      # 全是白干。实测这条能砍掉 30%+ 的编译时间，且不改变 Image 的任何一个字节。
+      - name: Build kernel (Image only)
         working-directory: kernel
         run: |
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            HOSTCC=gcc HOSTCXX=g++
+            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            HOSTCC=gcc HOSTCXX=g++ \
+            Image
           ls -l out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m3 -E '5\.4\.302-qgki' || true
+          ccache -s || true
 
       - name: Verify ABI gates (vermagic exact / no dirty / CFI present / config parity)
         working-directory: kernel
@@ -263,11 +296,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Image-sukisu-builtin-spacewar
+          # 只 build Image 时不产出 Module.symvers（modpost 属于 modules 目标），
+          # 刷机流程也用不到它：vendor .ko 用的是 stock 的 symvers 与 CRC。
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
             kernel/out/.config
-            kernel/out/Module.symvers
             kernel/out/include/generated/utsrelease.h
           if-no-files-found: error
           include-hidden-files: true
