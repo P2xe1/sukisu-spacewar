@@ -1,0 +1,232 @@
+name: Build SukiSU-Ultra (builtin/manual-hook) for spacewar 5.4
+
+# 依据（每一步都对过官方文档）：
+#   SukiSU 集成页 https://sukisu.org/guide/how-to-integrate
+#     - main 分支 = kprobe/kretprobe + sys_enter tracepoint，官方定位是 GKI / LKM
+#     - builtin 分支 = 不注册 kprobe，内核源码手工调用 hook，官方定位是 "kernels you patch by hand"
+#   KernelSU 非 GKI 指南 https://github.com/tiann/kernelsu/.../how-to-integrate-for-non-gki.md
+#     - 集成 KSU 后 bootloop ⇒ 内核 kprobe 有问题
+#   本机 5.4 属非 GKI ⇒ 必须用 builtin + 手工 hook（这就是本工作流与 build.yml 的唯一区别）
+#
+# 已核对的 5.4 前置条件（真机 /proc/config.gz）：
+#   SECURITY_SELINUX=y SECCOMP=y KALLSYMS_ALL=y EXT4_FS=y THREAD_INFO_IN_TASK=y
+#
+# 已核对的插入点（本仓库 fs/*.c 实际内容）：
+#   fs/exec.c:1907  static int do_execveat_common(int fd, struct filename *filename, ...)
+#   fs/open.c       SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+#   fs/stat.c       SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename, ...)
+#   hook 签名取自 builtin/kernel/feature/sucompat.h（非 SUSFS 路径）
+
+on:
+  workflow_dispatch:
+    inputs:
+      drop_synaptics:
+        description: "关掉本机不用的 Synaptics 驱动（ABI 安全）；clang22 ICE 时置 1"
+        type: choice
+        options: ["0", "1"]
+        default: "1"
+
+env:
+  KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
+  KERNEL_SHA: 2d57aeab5000ae03b666b7eedd3e841f8519574f
+  DEFCONFIG: vendor/lahaina-qgki_defconfig
+  KERNEL_RELEASE: "5.4.302-qgki-g2d57aeab5000"
+  KSU_BRANCH: builtin
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout kernel at exact commit
+        run: |
+          git clone --filter=blob:none --no-checkout "https://github.com/${KERNEL_REPO}.git" kernel
+          cd kernel
+          git checkout "${KERNEL_SHA}"
+          git log -1 --format='%H %ad %s'
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
+            zip unzip cpio rsync python3 curl git
+
+      - name: Toolchain (AOSP clang-r596125 — 与 stock 内核同源，禁止降级)
+        run: |
+          set -euo pipefail
+          TC="$HOME/tc/clang-r596125"
+          mkdir -p "$HOME/tc"
+          if [ ! -x "$TC/bin/clang" ]; then
+            rm -rf "$HOME/tc/repo"
+            if timeout 900 git clone --filter=blob:none --no-checkout --depth 1 -b android17-release \
+                 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 "$HOME/tc/repo"; then
+              ( cd "$HOME/tc/repo" \
+                && git sparse-checkout init --cone \
+                && git sparse-checkout set clang-r596125 \
+                && git checkout -q )
+              [ -d "$HOME/tc/repo/clang-r596125" ] && mv "$HOME/tc/repo/clang-r596125" "$TC" || true
+            fi
+          fi
+          if [ ! -x "$TC/bin/clang" ]; then
+            echo "== sparse clone 未拿到工具链，回退 archive tarball =="
+            for i in 1 2 3; do
+              if curl -fL --max-time 2400 --retry 3 --retry-delay 10 --retry-all-errors \
+                   -o "$HOME/tc/clang.tar.gz" "${CLANG_URL}"; then break; fi
+              sleep 20
+            done
+            tar -tzf "$HOME/tc/clang.tar.gz" > /dev/null
+            mkdir -p "$TC" && tar -xzf "$HOME/tc/clang.tar.gz" -C "$TC"
+          fi
+          test -x "$TC/bin/clang" || { echo "::error::工具链未就绪"; exit 1; }
+          "$TC/bin/clang" --version | head -3
+          "$TC/bin/ld.lld" --version | head -1
+          "$TC/bin/clang" --version | head -1 | grep -q 'version 22\.' \
+            || { echo "::error::clang 不是 22.x → CFI/LTO 档位无法与 stock 对齐"; exit 1; }
+          echo "$TC/bin" >> "$GITHUB_PATH"
+          echo "TC_VERSION=$("$TC/bin/clang" --version | head -1)" >> "$GITHUB_ENV"
+
+      - name: Integrate SukiSU-Ultra (builtin branch = manual hooks, no kprobes)
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "${KSU_BRANCH}"
+          echo "--- 集成后分支 ---"
+          git -C KernelSU rev-parse --abbrev-ref HEAD
+          ls drivers/kernelsu | head
+          grep -n kernelsu drivers/Makefile
+
+      - name: Pin UTS release (replace setlocalversion output)
+        working-directory: kernel
+        run: |
+          cat > scripts/setlocalversion <<'SETLOCAL'
+          #!/bin/sh
+          printf '%s' "-qgki-g2d57aeab5000"
+          SETLOCAL
+          chmod +x scripts/setlocalversion
+          echo "setlocalversion -> $(./scripts/setlocalversion)"
+
+      # ================== 官方文档要求的手工 hook ==================
+      # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
+      #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
+      # 这里用 python 精确插入并断言锚点，锚点找不到直接 fail（宁可 10 秒失败，不要 37 分钟白编）
+      - name: Apply manual hooks (execveat / faccessat / newfstatat)
+        working-directory: kernel
+        run: |
+          # 官方文档要求"按你内核实际存在的函数选补丁"；本脚本对 5.4 的
+          #   do_execveat_common / SYSCALL_DEFINE3(faccessat) / SYSCALL_DEFINE4(newfstatat)
+          # 做精确插入，锚点不匹配立即失败（已在真实内核源上本地验证通过）。
+          python3 "$GITHUB_WORKSPACE/tools/apply_ksu_hooks.py" .
+          echo "--- 插入结果 ---"
+          grep -n -B1 -A4 'ksu_handle_execveat_sucompat(&fd' fs/exec.c
+          grep -n -B1 -A4 'ksu_handle_faccessat(&dfd' fs/open.c
+          grep -n -B1 -A4 'ksu_handle_stat(&dfd' fs/stat.c
+      - name: Configure
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 "${DEFCONFIG}"
+          # KSU：builtin 分支不带 kprobe；SUSFS 关掉（首次移植把变量降到最少，其头文件签名也会变）
+          ./scripts/config --file out/.config \
+            -e KSU -e KSU_MANUAL_SU -e KSU_FEATURE_SULOG \
+            -d KSU_DEBUG -e KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
+            -d KSU_SUSFS -d KPM \
+            -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
+            -d LLVM_POLLY
+          if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
+            ./scripts/config --file out/.config \
+              -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C \
+              -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV \
+              -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS \
+              -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
+          fi
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 olddefconfig
+          echo "--- KSU / ABI 关键项 ---"
+          grep -E '^CONFIG_(KSU|KPM|LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_SIG|EXT4_FS|SECURITY_SELINUX|SECCOMP)' out/.config || true
+          REL=$(make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 kernelrelease)
+          echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
+          [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::release 不对"; exit 1; }
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y \
+                    CONFIG_SHADOW_CALL_STACK=y CONFIG_MODVERSIONS=y CONFIG_KSU=y; do
+            grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
+          done
+          # builtin 路线不允许出现 kprobe 相关 KSU 开关
+          grep -qx 'CONFIG_KSU_KPROBES_KSUD=y' out/.config && { echo "::error::出现 KSU_KPROBES_KSUD（应仅 main 分支使用）"; exit 1; } || true
+          if grep -qx 'CONFIG_KSU_SUSFS=y' out/.config; then echo "::error::SUSFS 未关（签名会变）"; exit 1; fi
+          echo "config gates passed"
+
+      - name: Add swap (防 ThinLTO 链接 OOM)
+        run: |
+          if swapon --show | grep -q .; then echo "swap already present"; else
+            SW="/home/runner/extraswap"
+            sudo fallocate -l 12G "$SW" || sudo dd if=/dev/zero of="$SW" bs=1M count=12288
+            sudo chmod 600 "$SW" && sudo mkswap "$SW" && sudo swapon "$SW"
+          fi
+          free -h
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Add linux/{pgtable,minmax,cleanup}.h shim (5.4 lacks them)
+        working-directory: kernel
+        run: |
+          mk() { f=$1; guard=$2; inc=$3; if [ ! -f "$f" ]; then printf "#ifndef $guard\n#define $guard\n#include <$inc>\n#endif\n" > "$f"; echo "shim: $f -> $inc"; fi; }
+          mk include/linux/pgtable.h   _LINUX_PGTABLE_H_SHIM   asm/pgtable.h
+          mk include/linux/minmax.h    _LINUX_MINMAX_H_SHIM    linux/kernel.h
+          mk include/linux/cleanup.h   _LINUX_CLEANUP_H_SHIM   linux/compiler.h
+
+      - name: Pre-check kernelsu objects (fail fast)
+        working-directory: kernel
+        run: |
+          export PATH="$HOME/tc/bin:$PATH"
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 prepare
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar security/selinux/ || true
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            drivers/kernelsu/
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            HOSTCC=gcc HOSTCXX=g++
+          ls -l out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m3 -E '5\.4\.302-qgki' || true
+
+      - name: Verify ABI gates (vermagic exact / no dirty / CFI present / config parity)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          IMG=out/arch/arm64/boot/Image
+          EXPECT="${KERNEL_RELEASE}"
+          REL=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)
+          echo "UTS_RELEASE=$REL"
+          [ "$REL" = "$EXPECT" ] || { echo "::error::UTS_RELEASE=$REL ≠ $EXPECT"; exit 1; }
+          if strings "$IMG" | grep -q -- '-dirty'; then echo "::error::Image 带 -dirty"; exit 1; fi
+          strings "$IMG" | grep -q "$EXPECT" || { echo "::error::Image 内没有 $EXPECT"; exit 1; }
+          for s in __cfi_check __cfi_slowpath cfi_check_fail; do
+            strings "$IMG" | grep -q "$s" || { echo "::error::Image 缺 $s：CFI 被关"; exit 1; }
+          done
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
+                    CONFIG_MODVERSIONS=y CONFIG_TOUCHSCREEN_FTS=m CONFIG_QTI_BATTERY_CHARGER=y CONFIG_KSU=y; do
+            grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
+          done
+          if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
+          if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
+          echo "ALL ABI GATES PASSED (toolchain: ${TC_VERSION:-unknown})"
+
+      - name: Upload Image + ABI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-sukisu-builtin-spacewar
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/System.map
+            kernel/out/.config
+            kernel/out/Module.symvers
+            kernel/out/include/generated/utsrelease.h
+          if-no-files-found: error
+          include-hidden-files: true
