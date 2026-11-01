@@ -186,6 +186,10 @@ jobs:
         run: |
           export PATH="$HOME/tc/bin:$PATH"
           make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 prepare
+          # builtin 分支的 kernel_includes.h 会 #include <generated/compile.h>，
+          # 而该文件只在完整构建时才生成；pre-check 必须先显式生成，否则误报失败。
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 include/generated/compile.h
+          test -f out/include/generated/compile.h || { echo "::error::compile.h 未生成"; exit 1; }
           make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar security/selinux/ || true
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
