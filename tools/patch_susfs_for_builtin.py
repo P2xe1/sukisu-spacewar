@@ -42,6 +42,7 @@ RENAMES = [
     ("susfs_set_uname", "susfs155_set_uname"),
     ("susfs_set_log", "susfs155_set_log"),
     ("susfs_add_open_redirect", "susfs155_add_open_redirect"),
+    ("susfs_set_cmdline_or_bootconfig", "susfs155_set_cmdline_or_bootconfig"),
 ]
 
 COPY_PATTERNS = [
@@ -52,11 +53,48 @@ COPY_PATTERNS = [
 
 V2_DECLS = """
 
-/* ==================== KSU_SUSFS_V2COMPAT: builtin 期望的 v2.x 入口 ====================
- * 实现见 drivers/kernelsu/supercall/susfs_v2_compat.c：
- * 入参就是 ksud 的 payload（末尾带 err），内部逐字段映射到 v1.5.5 的 susfs155_*。
- * 没实现的命令把 err 写成 126，ksud 视为"内核不支持，跳过"。
+/* ==================== KSU_SUSFS_V2COMPAT: builtin 期望的 v2.x 接口 ====================
+ * 实现见 drivers/kernelsu/supercall/susfs_v2_compat.c。
+ * 下面这些宏/helper 在 susfs v1.5.5 里没有（v2.x 才有），但 SukiSU builtin 会用到：
+ *   - supercall/dispatch.c 需要 SUSFS_MAGIC 与 4 个新命令号
+ *     （数值取自 userspace/ksud/src/susfs/abi/consts.rs，必须逐位一致）
+ *   - feature/adb_root.c 需要 susfs_starts_with / susfs_ends_with
  */
+#ifndef SUSFS_MAGIC
+#define SUSFS_MAGIC 0xFAFAFAFA
+#endif
+#ifndef CMD_SUSFS_ADD_SUS_PATH_LOOP
+#define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x00055553
+#endif
+#ifndef CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS
+#define CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS 0x00055561
+#endif
+#ifndef CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING
+#define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING 0x00060010
+#endif
+#ifndef CMD_SUSFS_ADD_SUS_MAP
+#define CMD_SUSFS_ADD_SUS_MAP 0x00060020
+#endif
+#ifndef CMD_SUSFS_SET_PRIORITY_UID_FILTER
+#define CMD_SUSFS_SET_PRIORITY_UID_FILTER 0x00060030
+#endif
+
+#include <linux/string.h>
+
+static inline bool susfs_starts_with(const char *str, const char *prefix)
+{
+	return !strncmp(str, prefix, strlen(prefix));
+}
+
+static inline bool susfs_ends_with(const char *str, const char *suffix)
+{
+	size_t sl = strlen(str), pl = strlen(suffix);
+
+	return sl >= pl && !strcmp(str + sl - pl, suffix);
+}
+
+/* 入参就是 ksud 的 payload（末尾带 err），内部逐字段映射到 v1.5.5 的 susfs155_*；
+ * 没实现的命令把 err 写成 126，ksud 视为"内核不支持，跳过"。 */
 int susfs_add_sus_path(void __user *user_info);
 int susfs_add_sus_path_loop(void __user *user_info);
 int susfs_add_sus_kstat(void __user *user_info);
