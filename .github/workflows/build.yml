@@ -109,7 +109,7 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
-          make -s ARCH=arm64 O=out "${DEFCONFIG}"
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 "${DEFCONFIG}"
           # ⚠️ 只允许“增加”KSU 相关项。LTO / CFI / SHADOW_CALL_STACK / EFI / MODVERSIONS
           #    一个都不许动：stock 的 /vendor_dlkm/*.ko 是 CFI+ThinLTO+modversions 编的，
           #    内核侧任何一项变化都会导致全部模块拒载（实测故障：触控失效 + 电量不显示）。
@@ -136,11 +136,11 @@ jobs:
               -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS \
               -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
           fi
-          make -s ARCH=arm64 O=out olddefconfig
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 olddefconfig
           echo "--- ABI 关键项（必须与 stock 一致）---"
           grep -E '^CONFIG_(LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_FORCE_LOAD|MODULE_SIG|EFI|LOCALVERSION|TOUCHSCREEN_FTS|QTI_BATTERY_CHARGER|QTI_PMIC_GLINK)' out/.config || true
           echo "--- 早失败闸门：kernelrelease 必须在编译前就对 =="
-          REL=$(make -s ARCH=arm64 O=out kernelrelease)
+          REL=$(make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 kernelrelease)
           echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
           [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::kernelrelease=$REL ≠ ${KERNEL_RELEASE}，不要浪费 17 分钟编译"; exit 1; }
           echo "--- KSU 项 ---"
@@ -252,10 +252,13 @@ jobs:
           done
 
           echo "== 4) .config 关键项 =="
-          for kv in CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
                     CONFIG_MODVERSIONS=y CONFIG_TOUCHSCREEN_FTS=m CONFIG_QTI_BATTERY_CHARGER=y; do
             grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
           done
+          if grep -qx 'CONFIG_CC_IS_GCC=y' out/.config; then
+            echo "::error::CONFIG_CC_IS_CLANG 未生效（Kconfig 是按 gcc 判定的），LTO/CFI 全没"; exit 1
+          fi
           if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then
             echo "::error::LTO_NONE=y：LTO 一关 CFI/SHADOW_CALL_STACK 跟着没，stock .ko 全灭"; exit 1
           fi

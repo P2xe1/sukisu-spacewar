@@ -84,7 +84,7 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
-          make -s ARCH=arm64 O=out "${DEFCONFIG}"
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 "${DEFCONFIG}"
           # 对照内核：只允许关掉 KSU（以及本机不用的 Synaptics），LTO/CFI/EFI/MODVERSIONS 一律不动
           ./scripts/config --file out/.config \
             -d KSU \
@@ -96,8 +96,8 @@ jobs:
           #   Assertion "!is_error()" failed (isl-noexceptions.h:78) in IslScheduleOptimizerPass
           #   udp_tunnel_nic.c / qcacld reg_build_chan_list.c 卒 → exit 134
           # 纯代码生成优化，关掉不影响 ABI（导出符号/CRC/vermagic 均不变）。
-          make -s ARCH=arm64 O=out olddefconfig
-          REL=$(make -s ARCH=arm64 O=out kernelrelease)
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 olddefconfig
+          REL=$(make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 kernelrelease)
           echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
           [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::kernelrelease=$REL ≠ ${KERNEL_RELEASE}"; exit 1; }
           echo "--- ABI 关键项 ---"
@@ -161,10 +161,13 @@ jobs:
           for s in __cfi_check __cfi_slowpath cfi_check_fail; do
             strings "$IMG" | grep -q "$s" || { echo "::error::Image 缺 $s：CFI 被关"; exit 1; }
           done
-          for kv in CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
                     CONFIG_MODVERSIONS=y CONFIG_TOUCHSCREEN_FTS=m CONFIG_QTI_BATTERY_CHARGER=y; do
             grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
           done
+          if grep -qx 'CONFIG_CC_IS_GCC=y' out/.config; then
+            echo "::error::CONFIG_CC_IS_CLANG 未生效（Kconfig 是按 gcc 判定的），LTO/CFI 全没"; exit 1
+          fi
           if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
           if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
           echo "ALL ABI GATES PASSED (toolchain: ${TC_VERSION:-unknown})"
