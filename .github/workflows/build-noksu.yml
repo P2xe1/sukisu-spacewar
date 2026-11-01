@@ -28,33 +28,59 @@ jobs:
           sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
             zip unzip cpio rsync python3 python3-pip curl git
 
-      - name: Toolchain (system clang-18 + lld-18, fast path)
+      # stock 内核 = AOSP clang-r596125（22.0.2, +pgo +bolt +lto +mlgo）。
+      # 对照内核同样必须用同源工具链：LTO/CFI 一旦被降级，stock vendor .ko 全灭，
+      # 对照实验就失去意义（会把"模块拒载"误判成"KSU 的问题"）。
+      - name: Toolchain (AOSP clang-r596125 — 与 stock 内核同源，禁止降级)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-18 lld-18 llvm-18 libclang-18-dev 2>/dev/null || \
-          sudo apt-get install -y -qq clang lld llvm
-          mkdir -p "$HOME/tc/bin"
-          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
-            src=$(command -v "${t}-18" || command -v "$t")
-            [ -n "$src" ] && ln -sf "$src" "$HOME/tc/bin/$t"
-          done
-          "$HOME/tc/bin/clang" --version | head -2
-          "$HOME/tc/bin/ld.lld" --version | head -1
-          echo "$HOME/tc/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          TC="$HOME/tc/clang-r596125"
+          mkdir -p "$HOME/tc"
+          if [ ! -x "$TC/bin/clang" ]; then
+            rm -rf "$HOME/tc/repo"
+            if git clone --filter=blob:none --no-checkout --depth 1 -b android17-release \
+                 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 "$HOME/tc/repo"; then
+              ( cd "$HOME/tc/repo" \
+                && git sparse-checkout init --cone \
+                && git sparse-checkout set clang-r596125 \
+                && git checkout -q )
+              [ -d "$HOME/tc/repo/clang-r596125" ] && mv "$HOME/tc/repo/clang-r596125" "$TC" || true
+            fi
+          fi
+          if [ ! -x "$TC/bin/clang" ]; then
+            echo "== sparse clone 未拿到工具链，回退 archive tarball =="
+            for i in 1 2 3; do
+              if curl -fL --max-time 2400 --retry 3 --retry-delay 10 --retry-all-errors \
+                   -o "$HOME/tc/clang.tar.gz" "${CLANG_URL}"; then break; fi
+              sleep 20
+            done
+            tar -tzf "$HOME/tc/clang.tar.gz" > /dev/null
+            mkdir -p "$TC" && tar -xzf "$HOME/tc/clang.tar.gz" -C "$TC"
+          fi
+          test -x "$TC/bin/clang" || { echo "::error::工具链未就绪"; exit 1; }
+          "$TC/bin/clang" --version | head -3
+          "$TC/bin/ld.lld" --version | head -1
+          "$TC/bin/clang" --version | head -1 | grep -q 'version 22\.' \
+            || { echo "::error::clang 不是 22.x"; exit 1; }
+          echo "$TC/bin" >> "$GITHUB_PATH"
+          echo "TC_VERSION=$("$TC/bin/clang" --version | head -1)" >> "$GITHUB_ENV"
 
       - name: Configure
         working-directory: kernel
         run: |
+          set -euo pipefail
           make -s ARCH=arm64 O=out "${DEFCONFIG}"
+          # 对照内核：只允许关掉 KSU（以及本机不用的 Synaptics），LTO/CFI/EFI/MODVERSIONS 一律不动
           ./scripts/config --file out/.config \
             -d KSU \
-            -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE \
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
             -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE \
             -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_SPI \
-            -d EFI -d EFI_STUB
+            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-qgki-g2d57aeab5000"
           make -s ARCH=arm64 O=out olddefconfig
-          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES|LTO|DEBUG_INFO)' out/.config
+          echo "--- ABI 关键项 ---"
+          grep -E '^CONFIG_(LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_FORCE_LOAD|MODULE_SIG|EFI|LOCALVERSION)' out/.config || true
+          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES)' out/.config || true
 
       - name: Add swap (防 ThinLTO 链接 OOM)
         run: |
@@ -94,25 +120,44 @@ jobs:
           clang --version | head -1
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            HOSTCC=gcc HOSTCXX=g++ \
-            KCFLAGS="-DTWA_RESUME=1 -DTWA_NOWAIT=2 -include linux/sched/task.h -include linux/sched/signal.h -Wno-error=macro-redefined -Wno-macro-redefined -Wno-error=incompatible-function-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration"
+            HOSTCC=gcc HOSTCXX=g++
           ls -l out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m3 -E '5\.4\.302-qgki' || true
 
-      - name: Verify vermagic matches device
+      - name: Verify ABI gates (vermagic exact / no dirty / CFI present / config parity)
         working-directory: kernel
         run: |
-          VM=$(strings out/arch/arm64/boot/Image | grep -m1 -oE '5\.4\.302-qgki-g[0-9a-f]+' || true)
-          echo "vermagic=$VM"
-          test "$VM" = "5.4.302-qgki-g2d57aeab5000"
+          set -euo pipefail
+          IMG=out/arch/arm64/boot/Image
+          EXPECT=5.4.302-qgki-g2d57aeab5000
+          REL=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)
+          echo "UTS_RELEASE=$REL"
+          [ "$REL" = "$EXPECT" ] || { echo "::error::UTS_RELEASE 不等于 stock：vendor .ko 会全部拒载"; exit 1; }
+          if strings "$IMG" | grep -q -- '-dirty'; then
+            echo "::error::Image 带 -dirty"; exit 1
+          fi
+          for s in __cfi_check __cfi_slowpath cfi_check_fail; do
+            strings "$IMG" | grep -q "$s" || { echo "::error::Image 缺 $s：CFI 被关"; exit 1; }
+          done
+          for kv in CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
+                    CONFIG_MODVERSIONS=y CONFIG_TOUCHSCREEN_FTS=m CONFIG_QTI_BATTERY_CHARGER=y; do
+            grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
+          done
+          if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
+          if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
+          echo "ALL ABI GATES PASSED (toolchain: ${TC_VERSION:-unknown})"
 
-      - name: Upload Image
+      - name: Upload Image + ABI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Image-sukisu-spacewar
+          name: Image-noksu-spacewar
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+            kernel/out/.config
+            kernel/out/Module.symvers
+            kernel/out/include/generated/utsrelease.h
+          if-no-files-found: error
 
 
 

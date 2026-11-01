@@ -2,6 +2,12 @@ name: Build SukiSU-Ultra kernel for spacewar (PixelOS A17)
 
 on:
   workflow_dispatch:
+    inputs:
+      drop_synaptics:
+        description: "clang22 编 synaptics_dsx_fw_update.o 崩溃时置 1：关掉本机不用的 Synaptics 驱动（ABI 安全）。绝不允许用 LTO_NONE 换取编译通过"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
 
 env:
   KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
@@ -28,19 +34,47 @@ jobs:
           sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
             zip unzip cpio rsync python3 python3-pip curl git
 
-      - name: Toolchain (system clang-18 + lld-18, fast path)
+      # stock 内核是 AOSP clang-r596125（clang 22.0.2, +pgo +bolt +lto +mlgo）编的：
+      #   Linux version 5.4.302-qgki-g2d57aeab5000 (ci@PixelOS-CI) (Android (15071444, ... based on r596125) clang version 22.0.2
+      # CONFIG_CFI_CLANG=y 要求工具链支持 CFI+ThinLTO，换成 clang-18 就只能关 LTO，而 LTO 一关
+      # CFI/SHADOW_CALL_STACK 跟着没了 → stock 的 vendor .ko 全部拒载（触控/电量一起消失）。
+      - name: Toolchain (AOSP clang-r596125 — 与 stock 内核同源，禁止降级)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-18 lld-18 llvm-18 libclang-18-dev 2>/dev/null || \
-          sudo apt-get install -y -qq clang lld llvm
-          mkdir -p "$HOME/tc/bin"
-          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
-            src=$(command -v "${t}-18" || command -v "$t")
-            [ -n "$src" ] && ln -sf "$src" "$HOME/tc/bin/$t"
-          done
-          "$HOME/tc/bin/clang" --version | head -2
-          "$HOME/tc/bin/ld.lld" --version | head -1
-          echo "$HOME/tc/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          TC="$HOME/tc/clang-r596125"
+          mkdir -p "$HOME/tc"
+          if [ ! -x "$TC/bin/clang" ]; then
+            # 主路径：git partial clone + sparse-checkout。走 git 协议、可增量、可校验；
+            # gerrit 的 +archive 是“动态打包 + 无 Content-Length”，断流即废（历史故障根因之一）。
+            rm -rf "$HOME/tc/repo"
+            if git clone --filter=blob:none --no-checkout --depth 1 -b android17-release \
+                 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 "$HOME/tc/repo"; then
+              ( cd "$HOME/tc/repo" \
+                && git sparse-checkout init --cone \
+                && git sparse-checkout set clang-r596125 \
+                && git checkout -q )
+              [ -d "$HOME/tc/repo/clang-r596125" ] && mv "$HOME/tc/repo/clang-r596125" "$TC" || true
+            fi
+          fi
+          if [ ! -x "$TC/bin/clang" ]; then
+            echo "== sparse clone 未拿到工具链，回退 archive tarball =="
+            for i in 1 2 3; do
+              echo "attempt $i"
+              if curl -fL --max-time 2400 --retry 3 --retry-delay 10 --retry-all-errors \
+                   -o "$HOME/tc/clang.tar.gz" "${CLANG_URL}"; then break; fi
+              sleep 20
+            done
+            tar -tzf "$HOME/tc/clang.tar.gz" > /dev/null
+            mkdir -p "$TC" && tar -xzf "$HOME/tc/clang.tar.gz" -C "$TC"
+          fi
+          test -x "$TC/bin/clang" || { echo "::error::工具链未就绪"; exit 1; }
+          "$TC/bin/clang" --version | head -3
+          "$TC/bin/ld.lld" --version | head -1
+          # 版本硬校验：stock banner 是 "based on r596125 ... clang version 22.0.2"
+          "$TC/bin/clang" --version | head -1 | grep -q 'version 22\.' \
+            || { echo "::error::clang 不是 22.x → CFI/LTO 档位无法与 stock 对齐"; exit 1; }
+          echo "$TC/bin" >> "$GITHUB_PATH"
+          echo "TC_VERSION=$("$TC/bin/clang" --version | head -1)" >> "$GITHUB_ENV"
 
       - name: Integrate SukiSU-Ultra (main branch = kprobe hooks)
         working-directory: kernel
@@ -52,15 +86,34 @@ jobs:
       - name: Configure
         working-directory: kernel
         run: |
+          set -euo pipefail
           make -s ARCH=arm64 O=out "${DEFCONFIG}"
+          # ⚠️ 只允许“增加”KSU 相关项。LTO / CFI / SHADOW_CALL_STACK / EFI / MODVERSIONS
+          #    一个都不许动：stock 的 /vendor_dlkm/*.ko 是 CFI+ThinLTO+modversions 编的，
+          #    内核侧任何一项变化都会导致全部模块拒载（实测故障：触控失效 + 电量不显示）。
           ./scripts/config --file out/.config \
             -e KSU -e KSU_MANUAL_SU -e KALLSYMS -e KALLSYMS_ALL -e KPROBES -e KPROBE_EVENTS \
             -d KSU_DEBUG -e KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
-            -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE \
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
-            -d EFI -d EFI_STUB
+            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-qgki-g2d57aeab5000"
+          # vermagic 必须逐字节等于 5.4.302-qgki-g2d57aeab5000：
+          #   stock 用 CONFIG_LOCALVERSION="-qgki" + LOCALVERSION_AUTO 得到 -g<sha>，
+          #   这里树是 dirty 的（sed/新增文件），AUTO 会追加 -dirty → 模块全灭。
+          #   直接把整串钉死，并关掉 AUTO，与工作树是否干净彻底解耦。
+          #   注意：把改动 commit 掉解决不了（git describe 会换成新 sha）。
+          if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
+            echo "== drop_synaptics=1：关掉本机不用的 Synaptics 驱动（ABI 安全）=="
+            ./scripts/config --file out/.config \
+              -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C \
+              -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV \
+              -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS \
+              -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
+          fi
           make -s ARCH=arm64 O=out olddefconfig
-          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES|LTO|DEBUG_INFO)' out/.config
+          echo "--- ABI 关键项（必须与 stock 一致）---"
+          grep -E '^CONFIG_(LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_FORCE_LOAD|MODULE_SIG|EFI|LOCALVERSION|TOUCHSCREEN_FTS|QTI_BATTERY_CHARGER|QTI_PMIC_GLINK)' out/.config || true
+          echo "--- KSU 项 ---"
+          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES)' out/.config || true
 
       - name: Add swap (防 ThinLTO 链接 OOM)
         run: |
@@ -103,6 +156,21 @@ jobs:
           wc -l drivers/kernelsu/ksu_54_stubs.c
           tail -3 drivers/kernelsu/Kbuild
 
+      - name: Scope 5.4 compat flags to kernelsu only (禁止全局 KCFLAGS)
+        working-directory: kernel
+        run: |
+          # 全局 KCFLAGS="-include linux/sched/*.h" 会让 genksyms 在处理每个导出符号时看到不同的
+          # 类型环境 → 导出符号 CRC 漂移的隐性风险。改成只作用于 drivers/kernelsu/ 的 ccflags-y。
+          cat >> drivers/kernelsu/Kbuild <<'KSUFLAGS'
+          # --- 5.4 兼容开关（仅本目录）---
+          ccflags-y += -DTWA_RESUME=1 -DTWA_NOWAIT=2 \
+                       -include linux/sched/task.h -include linux/sched/signal.h \
+                       -Wno-error=macro-redefined -Wno-macro-redefined \
+                       -Wno-error=incompatible-function-pointer-types \
+                       -Wno-error=int-conversion -Wno-error=implicit-function-declaration
+          KSUFLAGS
+          tail -6 drivers/kernelsu/Kbuild
+
       - name: Pre-check kernelsu objects (fail fast)
         working-directory: kernel
         run: |
@@ -111,7 +179,6 @@ jobs:
           make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar security/selinux/ || true
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            KCFLAGS="-DTWA_RESUME=1 -DTWA_NOWAIT=2 -include linux/sched/task.h -include linux/sched/signal.h -Wno-error=macro-redefined -Wno-macro-redefined -Wno-error=incompatible-function-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration" \
             drivers/kernelsu/
       - name: Build kernel
         working-directory: kernel
@@ -119,19 +186,79 @@ jobs:
           clang --version | head -1
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            HOSTCC=gcc HOSTCXX=g++ \
-            KCFLAGS="-DTWA_RESUME=1 -DTWA_NOWAIT=2 -include linux/sched/task.h -include linux/sched/signal.h -Wno-error=macro-redefined -Wno-macro-redefined -Wno-error=incompatible-function-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration"
+            HOSTCC=gcc HOSTCXX=g++
           ls -l out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m3 -E '5\.4\.302-qgki' || true
 
-      - name: Verify vermagic matches device
+      # ================== ABI 闸门（任何一条不过都不产出可刷产物）==================
+      # 参考故障：run 41257959455 的 Image 是 5.4.302-qgki-g2d57aeab5000-dirty + 无 __cfi_check，
+      # 刷入后 /vendor_dlkm 全模块拒载 → 触控失效、电量不显示。
+      - name: Verify ABI gates (vermagic exact / no dirty / CFI present / config parity)
         working-directory: kernel
         run: |
-          VM=$(strings out/arch/arm64/boot/Image | grep -m1 -oE '5\.4\.302-qgki-g[0-9a-f]+' || true)
-          echo "vermagic=$VM"
-          test "$VM" = "5.4.302-qgki-g2d57aeab5000"
+          set -euo pipefail
+          IMG=out/arch/arm64/boot/Image
+          EXPECT=5.4.302-qgki-g2d57aeab5000
 
-      - name: Upload Image
+          echo "== 1) 精确 UTS_RELEASE（等值比较，禁止正则截前缀）=="
+          REL=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)
+          echo "UTS_RELEASE=$REL"
+          if [ "$REL" != "$EXPECT" ]; then
+            echo "::error::UTS_RELEASE=$REL ≠ $EXPECT；stock vendor .ko 会全部拒载（触控/电量/音频/WiFi 一起挂）"
+            exit 1
+          fi
+
+          echo "== 2) Image 内不许出现 -dirty =="
+          if strings "$IMG" | grep -q -- '-dirty'; then
+            echo "::error::Image 带 -dirty：CONFIG_LOCALVERSION_AUTO 未关闭"
+            exit 1
+          fi
+          strings "$IMG" | grep -q "$EXPECT" || { echo "::error::Image 内没有 $EXPECT"; exit 1; }
+
+          echo "== 3) CFI / SCS 必须与 stock 同档 =="
+          for s in __cfi_check __cfi_slowpath cfi_check_fail; do
+            strings "$IMG" | grep -q "$s" || { echo "::error::Image 缺 $s → CFI 被关，CFI 编译的 stock .ko 无法加载"; exit 1; }
+          done
+
+          echo "== 4) .config 关键项 =="
+          for kv in CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
+                    CONFIG_MODVERSIONS=y CONFIG_TOUCHSCREEN_FTS=m CONFIG_QTI_BATTERY_CHARGER=y; do
+            grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
+          done
+          if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then
+            echo "::error::LTO_NONE=y：LTO 一关 CFI/SHADOW_CALL_STACK 跟着没，stock .ko 全灭"; exit 1
+          fi
+          if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then
+            echo "::error::MODULE_SIG 被打开：stock .ko 未签名会被拒载"; exit 1
+          fi
+          if grep -qx 'CONFIG_MODULE_FORCE_LOAD=y' out/.config; then
+            echo "::error::MODULE_FORCE_LOAD=y 会掩盖 vermagic 问题，禁止开启"; exit 1
+          fi
+
+          echo "== 5) 与真机 config 对比（ABI 关键项硬失败；其余差异仅提示）=="
+          if [ -f "$GITHUB_WORKSPACE/diag/stock_config.txt" ]; then
+            sed -E 's/[[:space:]]+$//' out/.config | sort > /tmp/build.config.sorted
+            sed -E 's/[[:space:]]+$//' "$GITHUB_WORKSPACE/diag/stock_config.txt" | sort > /tmp/stock.config.sorted
+            diff /tmp/stock.config.sorted /tmp/build.config.sorted > /tmp/config.diff || true
+            echo "配置差异总数: $(grep -cE '^[<>]' /tmp/config.diff || true)"
+            ABI_KEYS='CONFIG_(LTO|CFI_CLANG|SHADOW_CALL_STACK|MODVERSIONS|MODULE_SIG|MODULE_FORCE_LOAD|MODULES=|PREEMPT=|SMP=|TRIM_UNUSED_KSYMS|UNUSED_SYMBOLS|RANDSTRUCT|KALLSYMS|KPROBES=|TOUCHSCREEN_FTS|QTI_BATTERY_CHARGER|QTI_PMIC_GLINK)'
+            HARD=$(grep -E '^[<>]' /tmp/config.diff | grep -E "$ABI_KEYS" || true)
+            if [ -n "$HARD" ]; then
+              echo "---- ABI 关键项与原厂不一致（阻断）----"
+              echo "$HARD"
+              echo "::error::ABI 关键配置项与真机 /proc/config.gz 不一致，刷入会导致 vendor 模块拒载"
+              exit 1
+            fi
+            echo "ABI 关键项与原厂一致"
+            echo "---- 其余差异（允许，仅提示）----"
+            grep -E '^[<>]' /tmp/config.diff | grep -vE "$ABI_KEYS" | head -40 || true
+          else
+            echo "::warning::diag/stock_config.txt 不存在，跳过 config 同源校验"
+          fi
+
+          echo "ALL ABI GATES PASSED (toolchain: ${TC_VERSION:-unknown})"
+
+      - name: Upload Image + ABI artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Image-sukisu-spacewar
@@ -139,6 +266,9 @@ jobs:
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
             kernel/out/.config
+            kernel/out/Module.symvers
+            kernel/out/include/generated/utsrelease.h
+          if-no-files-found: error
 
 
 
