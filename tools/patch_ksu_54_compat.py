@@ -136,16 +136,19 @@ def patch_pkg_observer(root: pathlib.Path, log):
 
 
 def patch_rules_after_policy(root: pathlib.Path, log):
-    """5.4 的 SELinux 规则时序修复。
+    """5.4 的 SELinux 规则时序修复（workqueue 版）。
 
-    真机日志（pstore, ignore_loglevel）证据：
-      KernelSU: apply_kernelsu_rules: type: policy_rwlock     <- init second_stage (t=1.285s)
-      selinux: Loaded file context from: ...                  <- 策略在 t=1.31s 之后才 load
-    5.4 走的是 stop_machine + 全局 policydb 的路径，此刻 policydb 还是空的，
-    于是 ksu_permissive("su") / ksu_allow("su", ALL, ALL, ALL) 全部打在空表上 ——
-    真机表现为 u:r:su:s0 依旧 enforcing（avc ... scontext=u:r:su:s0 permissive=0），
-    root shell 拿不到 adbd 的 stdio fd 而直接死。
-    修法：在 zygote exec（策略已 load、ksud 已跑 on_post_fs_data）处再 apply 一次。
+    真机证据链（pstore + ignore_loglevel）：
+      [1.285] KernelSU: apply_kernelsu_rules: type: policy_rwlock     <- init second_stage
+      [1.311] selinux: Loaded file context from: ...                  <- 策略更晚才 load
+      [3.436] KernelSU: on_post_fs_data!                              <- ksud 已在跑
+      [40.67] KernelSU: do_execveat_common su->sh!
+      [40.67] avc: denied { use } scontext=u:r:su:s0 tcontext=u:r:adbd:s0 tclass=fd permissive=0
+    5.4 走 stop_machine + 全局 policydb，apply 时 policydb 还是空的 → 规则全打空。
+
+    ⚠️ 第一版直接在 execve 路径里同步再调 apply_kernelsu_rules()，run 41288183918 刷入后
+       设备没进 Android（ABL 退回 fastboot）——因为 5.4 路径里有 stop_machine()，在 exec 上下文
+       里同步调用会卡死。改成 workqueue：zygote exec 时 schedule 一次，内核线程里再 apply。
     """
     p = root / "drivers" / "kernelsu" / "runtime" / "ksud.c"
     if not p.is_file():
@@ -156,27 +159,48 @@ def patch_rules_after_policy(root: pathlib.Path, log):
         log.append("SKIP runtime/ksud.c 已打过规则时序补丁")
         return 0
 
+    helper = (
+        "/* {m}: 5.4 的 apply_kernelsu_rules() 内含 stop_machine()，不能在 execve 路径同步调用\n"
+        " * （否则卡死启动）。改为投递 workqueue，待 zygote 起来、SELinux 策略 load 完再 apply。\n"
+        " * 依据：init second_stage 时 policydb 仍为空，规则会全部打在空表上。 */\n"
+        "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)\n"
+        "#include <linux/workqueue.h>\n"
+        "static void ksu_54_rules_work_fn(struct work_struct *w) {{ (void)w; apply_kernelsu_rules(); }}\n"
+        "static DECLARE_WORK(ksu_54_rules_work, ksu_54_rules_work_fn);\n"
+        "static void ksu_54_schedule_rules_apply(void)\n"
+        "{{\n"
+        "    static bool ksu_54_queued;\n"
+        "    if (!ksu_54_queued) {{\n"
+        "        ksu_54_queued = true;\n"
+        "        schedule_work(&ksu_54_rules_work);\n"
+        "    }}\n"
+        "}}\n"
+        "#endif\n"
+    ).format(m=MARK_RULES)
+
+    # 1) ksud.c 自己不带 #include（靠 ksu_main.c 的 Unity Build 前缀），
+    #    所以 helper 直接放文件最前面；此时 selinux.h 等声明已在同一 TU 里可见。
+    src = helper + "\n" + src
+
+    # 2) 每处 on_post_fs_data() 之前换成 schedule
     pat = re.compile(r"(?m)^([ \t]*)on_post_fs_data\(\);[ \t]*$")
     hits = pat.findall(src)
-    if len(hits) == 0:
+    if not hits:
         log.append("FAIL runtime/ksud.c 找不到 on_post_fs_data(); 锚点")
         return 1
     block = (
-        "{ind}/* {m}: init second_stage 处在策略 load 之前，apply_kernelsu_rules() 打在空 policydb 上；"
-        "此处（zygote exec）再 apply 一次 */\n"
-        "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)\n"
-        "{ind}apply_kernelsu_rules();\n"
-        "#endif\n"
+        "{ind}#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)\n"
+        "{ind}ksu_54_schedule_rules_apply();\n"
+        "{ind}#endif\n"
         "{ind}on_post_fs_data();"
     )
-    new, n = pat.subn(lambda m: block.format(ind=m.group(1), m=MARK_RULES), src)
+    src, n = pat.subn(lambda m: block.format(ind=m.group(1)), src)
     if n == 0:
         log.append("FAIL runtime/ksud.c 规则时序补丁未写入")
         return 1
-    p.write_text(new, encoding="utf-8", errors="surrogateescape")
-    log.append(f"OK   runtime/ksud.c: 在 {n} 处 on_post_fs_data() 前补 apply_kernelsu_rules()（<5.10）")
+    p.write_text(src, encoding="utf-8", errors="surrogateescape")
+    log.append(f"OK   runtime/ksud.c: workqueue 版规则补丁（{n} 处 on_post_fs_data 前 schedule）")
     return 0
-
 
 def main() -> int:
     if len(sys.argv) < 2:
