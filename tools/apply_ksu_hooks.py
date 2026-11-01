@@ -1,34 +1,28 @@
 #!/usr/bin/env python3
-"""按 SukiSU builtin 分支的真实入口给 5.4 内核打手工 hook（非 GKI 必需）。
+"""SukiSU-Ultra builtin 分支在 5.4 上的手工 hook（非 GKI 必需）。
 
-依据
-----
-* SukiSU 集成指南 https://sukisu.org/guide/how-to-integrate
-  builtin 分支 = 不注册 kprobe，内核源码手工调用 hook 入口。
-* KernelSU 非 GKI 指南：官方推荐 hook 下层的公共函数
-  do_execveat_common / vfs_read / vfs_statx / do_faccessat。
-* 签名以 builtin 分支源码为准（已逐个核对）：
-    feature/sucompat.c : int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
-                                                void *argv, void *envp, int *flags)
-        它内部先调 ksu_handle_execveat_ksud()（注入 SELinux 规则 / setup_ksu_cred /
-        on_post_fs_data / adb root），再转 ksu_handle_execveat_sucompat()。
-        ==> 必须调 ksu_handle_execveat；只调 _sucompat 会"能开机但 su/管理器不可用"。
-    feature/sucompat.h : int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
-                                                 int *mode, int *__unused_flags)   [SUSFS=n]
-                         int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
-    runtime/ksud.c     : int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
-                                                 size_t *count_ptr, loff_t **pos)
-                         extern bool ksu_vfs_read_hook
-        读 hook 负责触发 init.rc 注入 / post-fs-data / service / boot-completed，缺了它模块体系不工作。
+签名全部取自 builtin 分支源码（逐条核对）：
+  feature/sucompat.c : int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)
+                       —— 内部先 ksu_handle_execveat_ksud()（SELinux 规则/setup_ksu_cred/on_post_fs_data/adb root）再转 sucompat；
+                          只调 _sucompat 会"能开机但 su/管理器不可用"。
+  feature/sucompat.h : ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags)   [SUSFS=n]
+                       ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
+  runtime/ksud.c     : ksu_handle_vfs_read(struct file **, char __user **, size_t *, loff_t **)  + extern bool ksu_vfs_read_hook
+                       ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)
+  supercall/supercall.c : ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
 
-插入点（在 PixelOS-Devices/android_kernel_nothing_sm7325 @2d57aeab5000 上逐个核实）
-  fs/exec.c       do_execveat_common()   -> ksu_handle_execveat      （含 ksud 链路）
-  fs/open.c       do_faccessat()         -> ksu_handle_faccessat    （一处覆盖 faccessat/access）
-  fs/stat.c       vfs_statx()            -> ksu_handle_stat         （一处覆盖全部 stat 变体）
-  fs/read_write.c vfs_read()             -> ksu_handle_vfs_read     （ksu_vfs_read_hook 守卫）
+插入点均在本树 PixelOS-Devices/android_kernel_nothing_sm7325@2d57aeab5000 上核实：
+  fs/exec.c        do_execveat_common()           -> ksu_handle_execveat
+  fs/open.c        do_faccessat()                 -> ksu_handle_faccessat  (覆盖 faccessat + access)
+  fs/stat.c        vfs_statx()                    -> ksu_handle_stat       (覆盖全部 stat 变体)
+  fs/read_write.c  vfs_read()                     -> ksu_handle_vfs_read
+  fs/read_write.c  SYSCALL_DEFINE3(read)          -> ksu_handle_sys_read   (init.rc 注入)
+  kernel/reboot.c  SYSCALL_DEFINE4(reboot)        -> ksu_handle_sys_reboot (supercall / Manager 识别)
+
+注意：本树 fs/stat.c 里没有 int vfs_fstat( 的定义（只有调用点），故不做 vfs_fstat hook；
+      ksud 启动走 preinit 路径（本构建已能编出 preinit/preinit.o + runner.elf）。
 
 用法: python3 tools/apply_ksu_hooks.py <kernel_tree>
-退出码 0 = 全部插入；非 0 = 有锚点不匹配（宁可 10 秒失败，不要白编 37 分钟）
 """
 import pathlib
 import sys
@@ -56,12 +50,26 @@ STAT_HOOK = """#ifdef CONFIG_KSU
 
 """
 
-READ_HOOK = """#ifdef CONFIG_KSU
+VFS_READ_HOOK = """#ifdef CONFIG_KSU
 \textern bool ksu_vfs_read_hook;
 \textern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
 \t\t\t\t\tsize_t *count_ptr, loff_t **pos);
 \tif (unlikely(ksu_vfs_read_hook))
 \t\tksu_handle_vfs_read(&file, &buf, &count, &pos);
+#endif
+
+"""
+
+SYS_READ_HOOK = """#ifdef CONFIG_KSU
+\textern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);
+\tksu_handle_sys_read(fd, &buf, &count);
+#endif
+
+"""
+
+REBOOT_HOOK = """#ifdef CONFIG_KSU
+\textern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
+\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
 #endif
 
 """
@@ -82,7 +90,15 @@ PATCHES = [
     ("fs/read_write.c",
      "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)",
      "\n\tif (!(file->f_mode & FMODE_READ))",
-     READ_HOOK, "ksu_handle_vfs_read @ vfs_read"),
+     VFS_READ_HOOK, "ksu_handle_vfs_read @ vfs_read"),
+    ("fs/read_write.c",
+     "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)",
+     "\treturn ksys_read(fd, buf, count);\n",
+     SYS_READ_HOOK, "ksu_handle_sys_read @ read syscall"),
+    ("kernel/reboot.c",
+     "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
+     "\n\t/* We only trust the superuser with rebooting the system. */\n",
+     REBOOT_HOOK, "ksu_handle_sys_reboot @ reboot syscall"),
 ]
 
 SYMBOLS = {
@@ -90,6 +106,7 @@ SYMBOLS = {
     "fs/open.c": "ksu_handle_faccessat(&dfd",
     "fs/stat.c": "ksu_handle_stat(&dfd",
     "fs/read_write.c": "ksu_handle_vfs_read(&file",
+    "kernel/reboot.c": "ksu_handle_sys_reboot(magic1",
 }
 
 
@@ -106,25 +123,21 @@ def main() -> int:
     for rel, func_marker, anchor, block, note in PATCHES:
         p = root / rel
         src = p.read_text(encoding="utf-8", errors="surrogateescape")
-
         if src.count(func_marker) != 1:
             print(f"FAIL {rel}: 函数标记出现 {src.count(func_marker)} 次（期望 1）")
             rc = 1
             continue
-
         fstart = src.index(func_marker)
         idx = src.find(anchor, fstart + len(func_marker))
         if idx < 0:
             print(f"FAIL {rel}: 函数内找不到锚点 {anchor.strip()!r}")
             rc = 1
             continue
-
         tail = src[fstart + len(func_marker):idx]
         if ("SYSCALL_DEFINE" in tail) or ("\nstatic " in tail) or ("\nlong " in tail) or ("\nssize_t " in tail):
             print(f"FAIL {rel}: 锚点跨入下一个函数")
             rc = 1
             continue
-
         p.write_text(src[:idx] + block + src[idx:], encoding="utf-8", errors="surrogateescape")
         print(f"OK   {rel}: {note}")
 
@@ -135,8 +148,7 @@ def main() -> int:
         if sym not in (root / rel).read_text(encoding="utf-8", errors="surrogateescape"):
             print(f"FAIL {rel}: 插入后仍找不到 {sym}")
             return 1
-
-    print("ALL MANUAL HOOKS APPLIED (execveat->ksud / faccessat / stat / vfs_read)")
+    print("ALL MANUAL HOOKS APPLIED (execveat/vfs_read/sys_read/reboot/faccessat/stat)")
     return 0
 
 

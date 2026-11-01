@@ -131,6 +131,8 @@ jobs:
           grep -n -B1 -A4 'ksu_handle_execveat_sucompat(&fd' fs/exec.c
           grep -n -B1 -A4 'ksu_handle_faccessat(&dfd' fs/open.c
           grep -n -B1 -A4 'ksu_handle_stat(&dfd' fs/stat.c
+          grep -n -B1 -A4 'ksu_handle_sys_read(fd' fs/read_write.c
+          grep -n -B1 -A4 'ksu_handle_sys_reboot(magic1' kernel/reboot.c
       - name: Configure
         working-directory: kernel
         run: |
@@ -189,6 +191,9 @@ jobs:
           mk include/linux/pgtable.h   _LINUX_PGTABLE_H_SHIM   asm/pgtable.h
           mk include/linux/minmax.h    _LINUX_MINMAX_H_SHIM    linux/kernel.h
           mk include/linux/cleanup.h   _LINUX_CLEANUP_H_SHIM   linux/compiler.h
+          # builtin 的 kernel_includes.h:76 无条件 #include <linux/static_call.h>，
+          # 该头 5.10 才引入（本树 404）；实际代码未使用 static_call API，给空壳即可。
+          mk include/linux/static_call.h _LINUX_STATIC_CALL_H_SHIM linux/jump_label.h
 
       - name: Pre-check kernelsu objects (fail fast)
         working-directory: kernel
@@ -197,7 +202,9 @@ jobs:
           make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 prepare
           # builtin 分支的 kernel_includes.h 会 #include <generated/compile.h>，
           # 而该文件只在完整构建时才生成；pre-check 必须先显式生成，否则误报失败。
-          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 include/generated/compile.h
+          # 5.4 里 include/generated/compile.h 的生成规则在 init/Makefile（不在顶层 Makefile），
+          # 顶层直接 make 该文件名会 "No rule to make target"。正确做法是构建它的依赖 init/version.o。
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar init/version.o
           test -f out/include/generated/compile.h || { echo "::error::compile.h 未生成"; exit 1; }
           make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar security/selinux/ || true
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
@@ -234,7 +241,7 @@ jobs:
           if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
           if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
           echo "== 6) System.map 必须含 builtin 链路关键符号（证明 hook 真进了内核）=="
-          for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read \
+          for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read ksu_handle_sys_read ksu_handle_sys_reboot \
                      ksu_handle_faccessat ksu_handle_stat ksu_vfs_read_hook; do
             grep -qw "$sym" out/System.map || { echo "::error::System.map 缺 $sym"; exit 1; }
           done
