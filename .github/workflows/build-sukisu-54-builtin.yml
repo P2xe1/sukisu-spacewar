@@ -129,12 +129,11 @@ jobs:
       - name: Apply manual hooks (execveat / faccessat / newfstatat)
         working-directory: kernel
         run: |
-          # 官方文档要求"按你内核实际存在的函数选补丁"；本脚本对 5.4 的
-          #   do_execveat_common / SYSCALL_DEFINE3(faccessat) / SYSCALL_DEFINE4(newfstatat)
-          # 做精确插入，锚点不匹配立即失败（已在真实内核源上本地验证通过）。
+          # 6 处 hook：do_execveat_common / do_faccessat / vfs_statx / vfs_read / read syscall / reboot syscall
+          # 签名取自 builtin 源码，锚点不匹配立即失败（已在真实内核源上本地验证通过）。
           python3 "$GITHUB_WORKSPACE/tools/apply_ksu_hooks.py" .
           echo "--- 插入结果 ---"
-          grep -n -B1 -A4 'ksu_handle_execveat_sucompat(&fd' fs/exec.c
+          grep -n -B1 -A4 'ksu_handle_execveat(&fd' fs/exec.c
           grep -n -B1 -A4 'ksu_handle_faccessat(&dfd' fs/open.c
           grep -n -B1 -A4 'ksu_handle_stat(&dfd' fs/stat.c
           grep -n -B1 -A4 'ksu_handle_sys_read(fd' fs/read_write.c
