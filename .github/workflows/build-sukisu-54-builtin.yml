@@ -143,24 +143,13 @@ jobs:
         run: |
           set -euo pipefail
           make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 "${DEFCONFIG}"
-          # KSU：builtin 分支不带 kprobe；SUSFS 关掉（首次移植把变量降到最少，其头文件签名也会变）。
-          # 注意：builtin 的 Kconfig 里没有 KSU_MANUAL_SU / KSU_FEATURE_SULOG /
-          # KSU_DISABLE_MANAGER / KSU_DISABLE_POLICY，写上去会被 olddefconfig 静默丢弃，
-          # 只会让日志看起来"已生效"。真实生效的默认值：KSU_FEATURE_ADBROOT=y、KSU_SUSFS=y(已关)。
-          # LLVM_POLLY 必须关（clang-22 Polly ICE，run 41265857877）；DEBUG_INFO 关掉省盘省时。
-          # ⚠️ 这一段必须是**一条**命令：注释写在命令中间会把续行切断，
-          #    下一行的 "-d ..." 被 bash 当命令执行 → "-d: command not found" → 退出 127。
-          ./scripts/config --file out/.config \
-            -e KSU \
-            -d KSU_DEBUG -d KSU_SUSFS -d KPM \
-            -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
-            -d LLVM_POLLY
+          # 说明（保持为独立注释行，绝不夹在续行命令中间，否则 bash 会把 "-d ..." 当命令执行）：
+          #   builtin 的 Kconfig 只有 KSU / KSU_FEATURE_ADBROOT / KSU_DEBUG / KPM / KSU_SUSFS*，
+          #   写不存在的选项会被 olddefconfig 静默丢弃，只会让日志看起来"已生效"。
+          #   LLVM_POLLY 必须关（clang-22 Polly ICE，run 41265857877）；DEBUG_INFO 关掉省盘省时。
+          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KSU_SUSFS -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY
           if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
-            ./scripts/config --file out/.config \
-              -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C \
-              -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV \
-              -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS \
-              -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
+            ./scripts/config --file out/.config -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
           fi
           make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 olddefconfig
           echo "--- KSU / ABI 关键项 ---"
@@ -168,15 +157,12 @@ jobs:
           REL=$(make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 kernelrelease)
           echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
           [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::release 不对"; exit 1; }
-          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y \
-                    CONFIG_SHADOW_CALL_STACK=y CONFIG_MODVERSIONS=y CONFIG_KSU=y; do
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y CONFIG_MODVERSIONS=y CONFIG_KSU=y; do
             grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
           done
-          # builtin 路线不允许出现 kprobe 相关 KSU 开关
-          grep -qx 'CONFIG_KSU_KPROBES_KSUD=y' out/.config && { echo "::error::出现 KSU_KPROBES_KSUD（应仅 main 分支使用）"; exit 1; } || true
+          if grep -qx 'CONFIG_KSU_KPROBES_KSUD=y' out/.config; then echo "::error::出现 KSU_KPROBES_KSUD（应仅 main 分支使用）"; exit 1; fi
           if grep -qx 'CONFIG_KSU_SUSFS=y' out/.config; then echo "::error::SUSFS 未关（签名会变）"; exit 1; fi
           echo "config gates passed"
-
       - name: Add swap (防 ThinLTO 链接 OOM)
         run: |
           if swapon --show | grep -q .; then echo "swap already present"; else
