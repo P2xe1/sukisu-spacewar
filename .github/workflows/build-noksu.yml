@@ -90,6 +90,7 @@ jobs:
       - name: Build kernel
         working-directory: kernel
         run: |
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 prepare
           clang --version | head -1
           make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
@@ -112,6 +113,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
