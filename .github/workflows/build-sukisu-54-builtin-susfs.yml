@@ -186,35 +186,37 @@ jobs:
             echo "$f: $(grep -c 'susfs' $f) susfs 挂点"
           done
 
-      # ============ 补上 builtin 缺失的 SuSFS 命令通道（本次核心）============
-      # 用户态 ksud 4.3.0 通过 reboot(0xDEADBEEF, 0xFAFAFAFA, cmd, &payload) 下发 SuSFS 命令
-      # （userspace/ksud/src/susfs/abi/syscall.rs）；但 builtin 在 CONFIG_KSU_SUSFS=y 时
-      # 把 ksu_handle_sys_reboot() 换成了只装 fd 的 ksu_supercall_reboot_handler()，
-      # 没有任何代码把 SUSFS_MAGIC 分派到 susfs_add_sus_path()。
-      # 本步骤：
-      #   1) susfs/dispatch/susfs_dispatch.c  → drivers/kernelsu/supercall/susfs_dispatch.c
-      #      实现四参数 ksu_handle_sys_reboot()（与 fs/reboot.c 的 hook 签名一致），
-      #      把 ksud 的 payload（末尾带 err、字段顺序不同）逐字段映射到 v1.5.5 的
-      #      st_susfs_*；未实现的命令不写 err，ksud 会把 126 当作"不支持，跳过"。
-      #   2) susfs.c/susfs.h 的公开 API 去掉 __user、copy_from_user→memcpy，
-      #      让内核态可以直接调用（否则 access_ok 直接 -EFAULT）。
-      #   3) 把 dispatch 对象挂进 drivers/kernelsu/Makefile 的 ksu-y。
-      - name: Wire SuSFS reboot dispatcher into builtin (missing command channel)
+      # ============ 补 v2.x 风格入口层（builtin 的 dispatch.c 要的就是它）============
+      # 事实链：
+      #   1) builtin 的 kernel/supercall/dispatch.c:419 已经有完整分派：
+      #        if (magic2 == SUSFS_MAGIC && current_uid().val == 0) switch (cmd) {
+      #            case CMD_SUSFS_ADD_SUS_PATH: susfs_add_sus_path(arg); ...
+      #      ——reboot 通道是 builtin 自己实现的，不需要我们写。
+      #   2) 但它调用的是 v2.x 风格入口 int susfs_*(void __user *arg)，
+      #      共 ~19 个符号（含 susfs_show_version / get_enabled_features 等）。
+      #   3) 上游 5.4 停在 susfs v1.5.5，入口是 struct st_susfs_* 指针、无 err、
+      #      字段顺序也不同，且缺那 19 个符号；v2.3.0 只有 6.6/6.12 补丁。
+      #   => 本步骤把 v1.5.5 的 6 个同名实现 rename 成 susfs155_*，
+      #      并编入 susfs/dispatch/susfs_v2_compat.c 提供 v2.x 入口层（逐字段搬运）。
+      - name: Wire SUSFS v2-compat entry layer over v1.5.5 backend
         working-directory: kernel
         run: |
           set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/tools/patch_susfs_for_builtin.py" . "$GITHUB_WORKSPACE/susfs/dispatch/susfs_dispatch.c"
-          echo "--- 分派器检查 ---"
-          grep -n "KSU_SUSFS_MAGIC" drivers/kernelsu/supercall/susfs_dispatch.c
-          grep -n "int ksu_handle_sys_reboot" drivers/kernelsu/supercall/susfs_dispatch.c
-          grep -n "supercall/susfs_dispatch.o" drivers/kernelsu/Makefile
+          python3 "$GITHUB_WORKSPACE/tools/patch_susfs_for_builtin.py" . "$GITHUB_WORKSPACE/susfs/dispatch/susfs_v2_compat.c"
+          echo "--- 入口层检查 ---"
+          grep -n "susfs155_add_sus_path\|susfs155_set_uname" include/linux/susfs.h | head -4
+          grep -n "int susfs_add_sus_path(void __user" include/linux/susfs.h
+          grep -n "supercall/susfs_v2_compat.o" drivers/kernelsu/Makefile
           grep -c "memcpy(&info, user_info" fs/susfs.c
           ! grep -q "copy_from_user(&info, user_info" fs/susfs.c
+          echo "--- 确认 builtin 自己那份分派还在 ---"
+          grep -n "SUSFS_MAGIC" drivers/kernelsu/supercall/dispatch.c
 
-      # builtin 的胶水还引用两个 1.5.5 没有的符号（susfs_set_batch_sid 只在 rules.c 的
-      # >=5.10 分支里出现，5.4 不编译；pkg_observer 的 priority_app 需要它存在），
-      # 以及 5.4 没有 path_umount()（5.9+ 才有，susfs_try_umount 用它做自动卸载）。
-      - name: SUSFS compat stubs
+      # 5.4 没有 path_umount()（5.9+ 才有），susfs_try_umount 用它做自动卸载 → 空实现。
+      # 注意：susfs_set_batch_sid / susfs_set_current_proc_* / susfs_parse_priority_app_strings
+      # 现在分别由 builtin 的 selinux.c 与我们的 susfs_v2_compat.c 提供，
+      # 这里**不能**再定义，否则重复符号。
+      - name: SUSFS path_umount shim (5.4 lacks 5.9+ API)
         working-directory: kernel
         run: |
           set -euo pipefail
@@ -225,13 +227,13 @@ jobs:
           #include <linux/errno.h>
           #include <linux/path.h>
 
-          void susfs_set_batch_sid(void) { }
-          void susfs_parse_priority_app_strings(void) { }
+          /* 5.4 没有 path_umount()（5.9+），susfs_try_umount 用它自动卸载模块路径。
+             空实现 = 功能降级，但保证能编能启动（与 main 分支 ksu_54_stubs.c 同做法）。 */
           int path_umount(struct path *path, int flags) { return -ENOSYS; }
           KSUEOF
           echo 'ksu-y += ksu_susfs_compat.o' >> drivers/kernelsu/Makefile
           grep -q 'ksu-y += ksu_susfs_compat.o' drivers/kernelsu/Makefile
-          echo "--- Makefile 末尾 ---"; tail -4 drivers/kernelsu/Makefile
+          tail -4 drivers/kernelsu/Makefile
       # ================== 官方文档要求的手工 hook ==================
       # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
       #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
