@@ -39,6 +39,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
+      # 必须先 checkout 本仓库：下面的手工 hook 脚本在 tools/ 里（）
+      - name: Checkout build repo (for tools/)
+        uses: actions/checkout@v4
+
       - name: Checkout kernel at exact commit
         run: |
           git clone --filter=blob:none --no-checkout "https://github.com/${KERNEL_REPO}.git" kernel
