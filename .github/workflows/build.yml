@@ -138,6 +138,8 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+            kernel/out/.config
+
 
 
 
