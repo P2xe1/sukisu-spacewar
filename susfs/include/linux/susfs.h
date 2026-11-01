@@ -6,6 +6,9 @@
 #include <linux/utsname.h>
 #include <linux/mount.h>
 
+/* 内核侧版本串：SukiSU builtin 的 Makefile 直接 grep 这一行做 SUSFS_VERSION */
+#define SUSFS_VERSION "v1.5.2"
+
 /* shared with userspace ksu_susfs tool */
 #define CMD_SUSFS_ADD_SUS_PATH 0x55555
 #define CMD_SUSFS_ADD_SUS_MOUNT 0x55556

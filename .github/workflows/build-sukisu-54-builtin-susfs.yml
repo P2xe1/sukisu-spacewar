@@ -177,13 +177,29 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
+          # builtin 分支的构建文件叫 drivers/kernelsu/Makefile（不是 Kbuild！）。
+          # run 41323517291 就是踩了这个坑：新建 Kbuild 会**整体屏蔽** Makefile，
+          # 导致 drivers/kernelsu/built-in.a 为空 → 链接期 ksu_handle_* 全部 undefined。
+          test -f drivers/kernelsu/Makefile || { echo "::error::drivers/kernelsu/Makefile 不存在"; exit 1; }
+          test ! -f drivers/kernelsu/Kbuild || { echo "::error::drivers/kernelsu/Kbuild 存在，会屏蔽 Makefile"; exit 1; }
           cat > drivers/kernelsu/ksu_susfs_152_compat.c <<'KSUEOF'
+          #include <linux/types.h>
+          #include <linux/errno.h>
+          #include <linux/path.h>
+
           /* susfs 1.5.2 缺这两个 API（SukiSU builtin 按 >=1.5.3 调用），空实现无语义 */
           void susfs_set_batch_sid(void) { }
           void susfs_parse_priority_app_strings(void) { }
+
+          /* 5.4 没有 path_umount()（5.9+ 才有），susfs_try_umount 用它自动卸载模块路径。
+             与 main 分支 ksu_54_stubs.c 的做法一致：空实现，功能降级但保证能编能启动。 */
+          int path_umount(struct path *path, int flags) { return -ENOSYS; }
           KSUEOF
-          echo 'kernelsu-objs += ksu_susfs_152_compat.o' >> drivers/kernelsu/Kbuild
-          tail -3 drivers/kernelsu/Kbuild
+          echo 'ksu-y += ksu_susfs_152_compat.o' >> drivers/kernelsu/Makefile
+          echo "--- Makefile 末尾 ---"
+          tail -4 drivers/kernelsu/Makefile
+          echo "ksu-y 行数: $(grep -c '^ksu-y' drivers/kernelsu/Makefile)"
+          grep -q 'ksu-y += ksu_susfs_152_compat.o' drivers/kernelsu/Makefile
       # ================== 官方文档要求的手工 hook ==================
       # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
       #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
@@ -336,7 +352,7 @@ jobs:
           echo "== 6) System.map 必须含 builtin 链路关键符号（证明 hook 真进了内核）=="
           for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read ksu_handle_sys_read ksu_handle_sys_reboot \
                      ksu_handle_faccessat ksu_handle_stat ksu_handle_vfs_fstat ksu_vfs_read_hook \
-                     susfs_sus_path_by_path susfs_sus_kstat susfs_set_uname susfs_run_sus_path_loop; do
+                     susfs_sus_path_by_path susfs_sus_kstat susfs_set_uname susfs_run_sus_path_loop path_umount; do
             grep -qw "$sym" out/System.map || { echo "::error::System.map 缺 $sym"; exit 1; }
           done
           echo "builtin 符号齐全"
