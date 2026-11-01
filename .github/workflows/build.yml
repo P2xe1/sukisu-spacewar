@@ -27,6 +27,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
+      # 必须先 checkout 本仓库，否则 $GITHUB_WORKSPACE 里没有 diag/stock_config.txt
+      # （config 同源闸门会静默跳过，等于没校验）
+      - name: Checkout build repo (for diag/stock_config.txt)
+        uses: actions/checkout@v4
+
       - name: Checkout kernel at exact commit
         run: |
           git clone --filter=blob:none --no-checkout "https://github.com/${KERNEL_REPO}.git" kernel
@@ -312,6 +317,7 @@ jobs:
             kernel/out/Module.symvers
             kernel/out/include/generated/utsrelease.h
           if-no-files-found: error
+          include-hidden-files: true
 
 
 

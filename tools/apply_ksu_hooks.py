@@ -1,31 +1,47 @@
 #!/usr/bin/env python3
-"""按 SukiSU 官方文档给内核打手工 hook（builtin 分支，非 GKI 5.4 必需）。
+"""按 SukiSU builtin 分支的真实入口给 5.4 内核打手工 hook（非 GKI 必需）。
 
-文档依据：
-  https://sukisu.org/guide/how-to-integrate  （builtin branch：不注册 kprobe，手工调用 hook 入口）
-  https://github.com/tiann/kernelsu/blob/main/website/docs/guide/how-to-integrate-for-non-gki.md
-  hook 签名取自 builtin/kernel/feature/sucompat.h（非 SUSFS 路径，故此处要求 CONFIG_KSU_SUSFS=n）
+依据
+----
+* SukiSU 集成指南 https://sukisu.org/guide/how-to-integrate
+  builtin 分支 = 不注册 kprobe，内核源码手工调用 hook 入口。
+* KernelSU 非 GKI 指南：官方推荐 hook 下层的公共函数
+  do_execveat_common / vfs_read / vfs_statx / do_faccessat。
+* 签名以 builtin 分支源码为准（已逐个核对）：
+    feature/sucompat.c : int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+                                                void *argv, void *envp, int *flags)
+        它内部先调 ksu_handle_execveat_ksud()（注入 SELinux 规则 / setup_ksu_cred /
+        on_post_fs_data / adb root），再转 ksu_handle_execveat_sucompat()。
+        ==> 必须调 ksu_handle_execveat；只调 _sucompat 会"能开机但 su/管理器不可用"。
+    feature/sucompat.h : int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
+                                                 int *mode, int *__unused_flags)   [SUSFS=n]
+                         int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
+    runtime/ksud.c     : int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
+                                                 size_t *count_ptr, loff_t **pos)
+                         extern bool ksu_vfs_read_hook
+        读 hook 负责触发 init.rc 注入 / post-fs-data / service / boot-completed，缺了它模块体系不工作。
 
-插入点（已在 PixelOS-Devices/android_kernel_nothing_sm7325 @2d57aeab5000 上核对）：
-  fs/exec.c  static int do_execveat_common(...)            -> ksu_handle_execveat_sucompat
-  fs/open.c  SYSCALL_DEFINE3(faccessat, ...)               -> ksu_handle_faccessat
-  fs/stat.c  SYSCALL_DEFINE4(newfstatat, ...)              -> ksu_handle_stat
+插入点（在 PixelOS-Devices/android_kernel_nothing_sm7325 @2d57aeab5000 上逐个核实）
+  fs/exec.c       do_execveat_common()   -> ksu_handle_execveat      （含 ksud 链路）
+  fs/open.c       do_faccessat()         -> ksu_handle_faccessat    （一处覆盖 faccessat/access）
+  fs/stat.c       vfs_statx()            -> ksu_handle_stat         （一处覆盖全部 stat 变体）
+  fs/read_write.c vfs_read()             -> ksu_handle_vfs_read     （ksu_vfs_read_hook 守卫）
 
 用法: python3 tools/apply_ksu_hooks.py <kernel_tree>
-退出码 0 = 三处全部插入；非 0 = 有锚点不匹配（宁可早失败，不要白编 37 分钟）
+退出码 0 = 全部插入；非 0 = 有锚点不匹配（宁可 10 秒失败，不要白编 37 分钟）
 """
 import pathlib
 import sys
 
 EXEC_HOOK = """#ifdef CONFIG_KSU
-\textern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
-\t\t\t\t\t\tvoid *argv, void *envp, int *flags);
-\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+\textern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+\t\t\t\t\tvoid *argv, void *envp, int *flags);
+\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
 #endif
 
 """
 
-OPEN_HOOK = """#ifdef CONFIG_KSU
+FACCESSAT_HOOK = """#ifdef CONFIG_KSU
 \textern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
 \t\t\t\t\tint *mode, int *__unused_flags);
 \tksu_handle_faccessat(&dfd, &filename, &mode, NULL);
@@ -35,32 +51,45 @@ OPEN_HOOK = """#ifdef CONFIG_KSU
 
 STAT_HOOK = """#ifdef CONFIG_KSU
 \textern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
-\tksu_handle_stat(&dfd, &filename, &flag);
+\tksu_handle_stat(&dfd, &filename, &flags);
 #endif
 
 """
 
-# (相对路径, 函数标记, 函数内锚点, 钩子)   —— 先定位函数，再在函数体内找锚点，
-# 因为 fs/stat.c 里 "\tint error;\n\n\terror = vfs_fstatat(...)" 这种片段会被多个 fstatat 变体复用。
+READ_HOOK = """#ifdef CONFIG_KSU
+\textern bool ksu_vfs_read_hook;
+\textern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
+\t\t\t\t\tsize_t *count_ptr, loff_t **pos);
+\tif (unlikely(ksu_vfs_read_hook))
+\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);
+#endif
+
+"""
+
 PATCHES = [
     ("fs/exec.c",
-     "static int do_execveat_common(",
+     "static int do_execveat_common(int fd, struct filename *filename,",
      "\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);\n",
-     EXEC_HOOK),
+     EXEC_HOOK, "ksu_handle_execveat (含 ksud 链路)"),
     ("fs/open.c",
-     "SYSCALL_DEFINE3(faccessat,",
-     "\treturn do_faccessat(dfd, filename, mode);\n",
-     OPEN_HOOK),
+     "long do_faccessat(int dfd, const char __user *filename, int mode)",
+     "\n\tif (mode & ~S_IRWXO)",
+     FACCESSAT_HOOK, "ksu_handle_faccessat @ do_faccessat"),
     ("fs/stat.c",
-     "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,\n\t\tstruct stat __user *, statbuf, int, flag)\n{\n",
-     "\terror = vfs_fstatat(dfd, filename, &stat, flag);\n",
-     STAT_HOOK),
+     "int vfs_statx(int dfd, const char __user *filename, int flags,",
+     "\n\tif ((flags & ~(AT_SYMLINK_NOFOLLOW",
+     STAT_HOOK, "ksu_handle_stat @ vfs_statx"),
+    ("fs/read_write.c",
+     "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)",
+     "\n\tif (!(file->f_mode & FMODE_READ))",
+     READ_HOOK, "ksu_handle_vfs_read @ vfs_read"),
 ]
 
 SYMBOLS = {
-    "fs/exec.c": "ksu_handle_execveat_sucompat",
-    "fs/open.c": "ksu_handle_faccessat",
-    "fs/stat.c": "ksu_handle_stat",
+    "fs/exec.c": "ksu_handle_execveat(&fd",
+    "fs/open.c": "ksu_handle_faccessat(&dfd",
+    "fs/stat.c": "ksu_handle_stat(&dfd",
+    "fs/read_write.c": "ksu_handle_vfs_read(&file",
 }
 
 
@@ -70,41 +99,34 @@ def main() -> int:
         return 2
     root = pathlib.Path(sys.argv[1])
     if not (root / "fs" / "exec.c").is_file():
-        print(f"FAIL: {root} 看起来不是内核源码树")
+        print(f"FAIL: {root} 不是内核源码树")
         return 2
 
     rc = 0
-    for rel, func_marker, anchor, block in PATCHES:
+    for rel, func_marker, anchor, block, note in PATCHES:
         p = root / rel
         src = p.read_text(encoding="utf-8", errors="surrogateescape")
 
         if src.count(func_marker) != 1:
-            print(f"FAIL {rel}: 函数标记 {func_marker!r} 出现 {src.count(func_marker)} 次（期望 1）")
+            print(f"FAIL {rel}: 函数标记出现 {src.count(func_marker)} 次（期望 1）")
             rc = 1
             continue
 
         fstart = src.index(func_marker)
-        idx = src.find(anchor, fstart)
+        idx = src.find(anchor, fstart + len(func_marker))
         if idx < 0:
-            print(f"FAIL {rel}: 在 {func_marker!r} 之后找不到锚点 {anchor.strip()!r}")
+            print(f"FAIL {rel}: 函数内找不到锚点 {anchor.strip()!r}")
             rc = 1
             continue
 
-        # 锚点必须落在本函数体内：从函数结尾闭括号之前找，避免跨进下一个 fstatat 变体
-        # 做法：取 fstart 之后第一处锚点，然后确认 fstart..idx 之间没有出现新的函数定义
-        if idx < fstart + len(func_marker):
-            print(f"FAIL {rel}: 插入点在函数定义之前（锚点与函数标记重叠）")
-            rc = 1
-            continue
-        seg = src[fstart:idx]
-        tail = seg[len(func_marker):]
-        if ("SYSCALL_DEFINE" in tail) or ("\nstatic " in tail) or ("\nint " in tail):
-            print(f"FAIL {rel}: 锚点跨入了下一个函数，停止")
+        tail = src[fstart + len(func_marker):idx]
+        if ("SYSCALL_DEFINE" in tail) or ("\nstatic " in tail) or ("\nlong " in tail) or ("\nssize_t " in tail):
+            print(f"FAIL {rel}: 锚点跨入下一个函数")
             rc = 1
             continue
 
         p.write_text(src[:idx] + block + src[idx:], encoding="utf-8", errors="surrogateescape")
-        print(f"OK   {rel}: 已在 {func_marker} 内插入 hook")
+        print(f"OK   {rel}: {note}")
 
     if rc:
         return rc
@@ -114,7 +136,7 @@ def main() -> int:
             print(f"FAIL {rel}: 插入后仍找不到 {sym}")
             return 1
 
-    print("ALL MANUAL HOOKS APPLIED (execveat / faccessat / newfstatat)")
+    print("ALL MANUAL HOOKS APPLIED (execveat->ksud / faccessat / stat / vfs_read)")
     return 0
 
 

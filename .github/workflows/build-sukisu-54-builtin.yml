@@ -32,6 +32,7 @@ env:
   DEFCONFIG: vendor/lahaina-qgki_defconfig
   KERNEL_RELEASE: "5.4.302-qgki-g2d57aeab5000"
   KSU_BRANCH: builtin
+  KSU_COMMIT: b16e899a555e9b96aa1225f049cd7274820ca5b8   # builtin @2026-10-29
   CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
 
 jobs:
@@ -93,9 +94,15 @@ jobs:
       - name: Integrate SukiSU-Ultra (builtin branch = manual hooks, no kprobes)
         working-directory: kernel
         run: |
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "${KSU_BRANCH}"
-          echo "--- 集成后分支 ---"
-          git -C KernelSU rev-parse --abbrev-ref HEAD
+          set -euo pipefail
+          # setup.sh 的 `git checkout "$1" || echo ...` 会静默留在 main，所以这里固定 commit SHA
+          # 并在之后断言 HEAD/branch，避免"以为是 builtin，其实编的是 main"。
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "${KSU_COMMIT}"
+          ACTUAL=$(git -C KernelSU rev-parse HEAD)
+          BRANCH=$(git -C KernelSU rev-parse --abbrev-ref HEAD)
+          echo "KernelSU HEAD=$ACTUAL branch=$BRANCH"
+          [ "$ACTUAL" = "${KSU_COMMIT}" ] || { echo "::error::KernelSU 不在钉死的 commit ${KSU_COMMIT} 上（实际 $ACTUAL）"; exit 1; }
+          [ "$BRANCH" = "${KSU_BRANCH}" ] || { echo "::error::KernelSU 分支不是 ${KSU_BRANCH}（实际 $BRANCH）"; exit 1; }
           ls drivers/kernelsu | head
           grep -n kernelsu drivers/Makefile
 
@@ -131,9 +138,11 @@ jobs:
           make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 "${DEFCONFIG}"
           # KSU：builtin 分支不带 kprobe；SUSFS 关掉（首次移植把变量降到最少，其头文件签名也会变）
           ./scripts/config --file out/.config \
-            -e KSU -e KSU_MANUAL_SU -e KSU_FEATURE_SULOG \
-            -d KSU_DEBUG -e KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
-            -d KSU_SUSFS -d KPM \
+            -e KSU \
+            -d KSU_DEBUG -d KSU_SUSFS -d KPM
+          # 注意：builtin 的 Kconfig 里没有 KSU_MANUAL_SU / KSU_FEATURE_SULOG /
+          # KSU_DISABLE_MANAGER / KSU_DISABLE_POLICY，写上去会被 olddefconfig 静默丢弃，
+          # 只会让日志看起来"已生效"。真实生效的默认值：KSU_FEATURE_ADBROOT=y、KSU_SUSFS=y(已关)。
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
             -d LLVM_POLLY
           if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
@@ -224,6 +233,13 @@ jobs:
           done
           if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
           if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
+          echo "== 6) System.map 必须含 builtin 链路关键符号（证明 hook 真进了内核）=="
+          for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read \
+                     ksu_handle_faccessat ksu_handle_stat ksu_vfs_read_hook; do
+            grep -qw "$sym" out/System.map || { echo "::error::System.map 缺 $sym"; exit 1; }
+          done
+          echo "builtin 符号齐全"
+
           echo "ALL ABI GATES PASSED (toolchain: ${TC_VERSION:-unknown})"
 
       - name: Upload Image + ABI artifacts

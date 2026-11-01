@@ -20,6 +20,7 @@ param(
     [switch]$SkipFlash,
     [switch]$TestBoot,
     [switch]$BothSlots,
+    [string]$Workflow = "Build SukiSU-Ultra kernel",   # 自动选 run 时的 workflow 名过滤
     [string]$Slot = "auto",   # auto = 写当前活动槽（另一槽的系统可能不完整，切过去会起不来）
     [int]$BootTimeoutSec = 180
 )
@@ -51,10 +52,11 @@ function Die($m) { Log "ABORT: $m"; throw $m }
 
 # ============ 1) 找 run ============
 if (-not $RunId) {
-    $runs = gh run list --repo $repo --limit 10 --json databaseId,conclusion,workflowName | ConvertFrom-Json
-    $ok = $runs | Where-Object { $_.conclusion -eq 'success' } | Select-Object -First 1
-    if (-not $ok) { Die "没有成功的构建 run" }
+    $runs = gh run list --repo $repo --limit 20 --json databaseId,conclusion,workflowName | ConvertFrom-Json
+    $ok = $runs | Where-Object { $_.conclusion -eq 'success' -and $_.workflowName -like "*$Workflow*" } | Select-Object -First 1
+    if (-not $ok) { Die "没有成功的构建 run（workflow 过滤: $Workflow）" }
     $RunId = $ok.databaseId
+    Log "自动选中 run $RunId（workflow: $($ok.workflowName)）"
 }
 Log "使用 run $RunId"
 
@@ -102,7 +104,8 @@ if (-not $cfg) {
     $py = (Get-Command py -ErrorAction SilentlyContinue).Source
     if (-not $py) { $py = (Get-Command python -ErrorAction SilentlyContinue).Source }
     if ($py) {
-        & $py -3 "$root\tools\extract_ikconfig.py" $img.FullName $ik 2>&1 | ForEach-Object { Log $_ }
+        $pyArgs = if ((Split-Path $py -Leaf) -like 'py*') { @('-3') } else { @() }
+        & $py @pyArgs "$root\tools\extract_ikconfig.py" $img.FullName $ik 2>&1 | ForEach-Object { Log $_ }
     }
     if (Test-Path $ik) {
         $cfg = Get-Item $ik
@@ -260,7 +263,15 @@ if (-not $online) {
 }
 Start-Sleep -Seconds 20   # 等 init 加载模块、HAL 起来
 
+# 身份校验：自编内核的 banner 必须含 runner@（stock 是 ci@PixelOS-CI）。
+# 没有这一步，"触控正常"可能只是原厂内核在跑（fastboot boot 被 ABL 忽略时会这样）。
+$banner = ((& $ADB shell 'cat /proc/version' 2>&1) -join '')
+Log "  /proc/version: $($banner.Trim())"
+$isOurs = $banner -match 'runner@'
+Log "  内核身份: $(if($isOurs){'自编内核 ✔'}else{'仍是原厂内核 ✘（本次刷入未生效）'})"
+
 $checks = [ordered]@{
+    '运行的是自编内核'        = if ($isOurs) { '1' } else { '0' }
     'fts_tp 模块已加载'      = (& $ADB shell 'lsmod | grep -c "^fts_tp"' 2>&1) -join ''
     'fts_ts 输入设备已注册'  = (& $ADB shell 'getevent -pl 2>/dev/null | grep -c fts_ts' 2>&1) -join ''
     'battery 节点存在'       = (& $ADB shell 'test -e /sys/class/power_supply/battery && echo 1 || echo 0' 2>&1) -join ''
