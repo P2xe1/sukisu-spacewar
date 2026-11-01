@@ -355,9 +355,59 @@ if ($failed.Count -gt 0) {
     return
 }
 
-# ============ 7) SukiSU 验证 ============
-$ver = (& $ADB shell 'su -v' 2>&1) -join ''
-Log "su -v: $ver"
-$ksu = (& $ADB shell 'ls /data/adb/ksu 2>/dev/null; getprop | grep -i ksu' 2>&1) -join ' '
-Log "ksu 痕迹: $ksu"
-Log "完成：触控、电量、ADSP 三项均通过"
+# ============ 7) SukiSU 验证（root 到底通没通，逐项取证）============
+# 说明：KSU 的 su 走 ksud + allowlist，`adb shell su ...` 首次可能落在"待授权"上而挂住，
+#       所以每个 su 调用都用 toybox timeout / Job 双重超时，绝不无限等。
+function Invoke-AdbShellTimeout([string]$cmd, [int]$timeoutSec = 15) {
+    $job = Start-Job -ScriptBlock {
+        param($adbPath, $c)
+        & $adbPath shell $c 2>&1
+    } -ArgumentList $ADB, $cmd
+    if (Wait-Job $job -Timeout $timeoutSec) {
+        $out = Receive-Job $job -ErrorAction SilentlyContinue
+    } else {
+        $out = @('(timeout)')
+        Stop-Job $job -ErrorAction SilentlyContinue
+    }
+    Remove-Job $job -Force -ErrorAction SilentlyContinue
+    return (($out | Out-String).Trim())
+}
+
+$apk = Join-Path $root 'sukisu\SukiSU_v4.3.0_41100-release.apk'
+if (Test-Path $apk) {
+    $inst = (& $ADB install -r -g $apk 2>&1) -join ' '
+    Log "安装 SukiSU 管理器: $inst"
+} else {
+    Log "WARN: 没找到 $apk，跳过管理器安装"
+}
+$pkg = ((& $ADB shell 'pm list packages | grep -i -E "sukisu|kernelsu"' 2>&1) -join ' ').Trim()
+Log "管理器包名: $(if($pkg){$pkg}else{'(无) 已被隐藏或未安装'})"
+
+$ksudPath = Invoke-AdbShellTimeout 'ls -l /data/adb/ksud 2>/dev/null; ls -l /data/adb/ksu 2>/dev/null | head -5'
+Log "ksud / ksu 目录:`n$ksudPath"
+$ksudPs = ((& $ADB shell 'ps -A 2>/dev/null | grep -i ksud' 2>&1) -join ' ').Trim()
+Log "ksud 进程: $(if($ksudPs){$ksudPs}else{'(未见到，可能已退出/由 init 拉起过) '})"
+
+# KSU_FEATURE_ADBROOT=y 是 builtin 的默认项：`adb root` 能成功本身就是 KSU 在内核里工作的强证据
+$adbRoot = ((& $ADB root 2>&1) -join ' ').Trim()
+Log "adb root: $adbRoot"
+if ($adbRoot -match 'restarting adbd as root|already running as root') {
+    Start-Sleep -Seconds 3
+    Log ("  id(after adb root): " + (((& $ADB shell 'id' 2>&1) -join ' ').Trim()))
+}
+
+$suVer  = Invoke-AdbShellTimeout 'su -v' 12
+$suId   = Invoke-AdbShellTimeout 'su -c id' 15
+Log "su -v   : $suVer"
+Log "su -c id: $suId"
+$dmesg = ((& $ADB shell 'dmesg 2>/dev/null | grep -i -E "ksu|KernelSU" | tail -20' 2>&1) -join "`n").Trim()
+if ($dmesg) {
+    Set-Content -Path "$root\logs\dmesg_ksu_$RunId.log" -Value $dmesg -Encoding utf8
+    Log "dmesg ksu 关键行（已存 logs\dmesg_ksu_$RunId.log）:`n$dmesg"
+} else {
+    Log "dmesg 里没有 ksu 行（或 dmesg 被 restrict，需要 root）"
+}
+
+$rootOk = ($suId -match 'uid=0') -or ($dmesg -match 'ksu|KernelSU')
+Log "KSU root 证据: $(if($rootOk){'有（su 或 dmesg 至少一条成立）'}else{'无 —— 需要人工在管理器里授权 shell'})"
+Log "完成：触控、电量、ADSP 三项均通过；KSU 验证见上（详细日志 logs\kernel_install.log）"
