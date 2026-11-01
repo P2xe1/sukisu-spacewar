@@ -148,58 +148,66 @@ jobs:
           chmod +x scripts/setlocalversion
           echo "setlocalversion -> $(./scripts/setlocalversion)"
 
-      # ================== SUSFS v1.5.2 内核侧（必须排在 KSU 手工 hook 之前）==================
-      # 依据：susfs4ksu kernel_patches/（wspyams/susfs4ksu master）
-      #   - 50_add_susfs_in_kernel-5.4.patch 动 11 个文件；本树实测只有 fs/proc/base.c #8 与
-      #     fs/proc/task_mmu.c #3 打不上（CAF 的 maps/smaps 与 mainline 5.4 结构不同），
-      #     这两处只服务 CONFIG_KSU_SUSFS_SUS_MAP，故用 tools/strip_susfs_sus_map.py 剔除并关掉
-      #     SUS_MAP，其他功能（sus_path/sus_mount/sus_kstat/uname/cmdline/open_redirect/symbol hide）全留。
-      #   - fs/susfs.c + include/linux/susfs.h 原样拷入（补丁只加挂点，不含实现）。
-      # 顺序：SUSFS 会改 fs/open.c 的 do_faccessat（在 if (mode & ~S_IRWXO) 前插块），
-      #       而 KSU 的 ksu_handle_faccessat hook 锚点正是同一行 → 必须先 SUSFS 后 hook。
-      - name: Apply SUSFS v1.5.2 kernel patch (5.4, SUS_MAP hunks stripped)
+      # ================== SUSFS v1.5.5 内核侧（必须排在 KSU 手工 hook 之前）==================
+      # 版本选择依据：SukiSU builtin @ b16e899a 的 kernel_includes.h 无条件
+      #   #include <linux/susfs_def.h>（CONFIG_KSU_SUSFS 时），而 susfs 1.5.2 没有这个头 →
+      #   run 41325394530 直接 fatal error: 'linux/susfs_def.h' file not found。
+      # 另外 1.5.2 的 susfs.c 连 susfs_set_current_proc_no_su / susfs_*_auto_add_* 都没有，
+      # 与 builtin 的 SUSFS_INLINE_HOOK 分支完全不匹配。
+      # → 改用上游 canonical（gitlab.com/simonpunk/susfs4ksu）的 kernel-5.4 分支 = SUSFS v1.5.5。
+      #
+      # 补丁适配（本机对真实内核树逐文件验证，`git apply --check`=0）：
+      #   上游 50_add_susfs_in_kernel-5.4.patch 有 3 处 hunk 与 CAF sm7325 5.4 结构不符，
+      #   已在本机改成 50_add_susfs_in_kernel-5.4-spacewar-v155.patch：
+      #     a) include/linux/mount.h 本树 struct vfsmount 在 RESERVE(4) 后还有 void *data，
+      #        上下文对不上 → 手工把 RESERVE(4) 换成 ANDROID_KABI_USE(4, u64 susfs_mnt_id_backup)。
+      #     b) fs/namespace.c vfs_create_mount() 的 alloc_vfsmnt() 调用（本树仍是一参调用）
+      #        → 手工补上 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT 的三参调用块。
+      #     c) fs/proc/task_mmu.c 的 susfs_def.h include（本树 include 块多了 mm_inline.h/ctype.h）
+      #        → 手工插到 ctype.h 之后。
+      #   fs/proc/bootconfig.c 本树没有这个文件 → 该文件的 hunk 整个跳过，
+      #   因此 CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG 保持关闭。
+      - name: Apply SUSFS v1.5.5 kernel patch (5.4, adapted for spacewar/CAF tree)
         working-directory: kernel
         run: |
           set -euo pipefail
-          cp "$GITHUB_WORKSPACE/susfs/fs/susfs.c" fs/susfs.c
-          cp "$GITHUB_WORKSPACE/susfs/include/linux/susfs.h" include/linux/susfs.h
-          git apply --verbose "$GITHUB_WORKSPACE/susfs/50_add_susfs_in_kernel-5.4-nosusmap.patch"
+          cp "$GITHUB_WORKSPACE/susfs/v155/fs/susfs.c" fs/susfs.c
+          cp "$GITHUB_WORKSPACE/susfs/v155/fs/sus_su.c" fs/sus_su.c
+          cp "$GITHUB_WORKSPACE/susfs/v155/include/linux/susfs.h" include/linux/susfs.h
+          cp "$GITHUB_WORKSPACE/susfs/v155/include/linux/susfs_def.h" include/linux/susfs_def.h
+          cp "$GITHUB_WORKSPACE/susfs/v155/include/linux/sus_su.h" include/linux/sus_su.h
+          git apply --verbose --whitespace=nowarn "$GITHUB_WORKSPACE/susfs/50_add_susfs_in_kernel-5.4-spacewar-v155.patch"
           echo "--- SUSFS 挂点检查 ---"
-          grep -n "susfs.o" fs/Makefile
-          grep -n "susfs.h" fs/stat.c fs/open.c fs/namei.c
-          for f in fs/namei.c fs/readdir.c fs/proc_namespace.c kernel/sys.c mm/memfd.c; do
-            echo "$f: $(grep -c 'susfs_' $f) susfs 挂点"
+          grep -n "susfs" fs/Makefile
+          grep -n "susfs.h\|susfs_def.h" fs/stat.c fs/open.c fs/namei.c fs/proc/task_mmu.c include/linux/mount.h || true
+          grep -n "susfs_mnt_id_backup" include/linux/mount.h
+          grep -n "bypass_orig_flow" fs/namespace.c
+          for f in fs/namei.c fs/readdir.c fs/proc_namespace.c kernel/sys.c fs/namespace.c fs/dcache.c fs/exec.c; do
+            echo "$f: $(grep -c 'susfs' $f) susfs 挂点"
           done
 
-      # SukiSU builtin 的 SUSFS 胶水按 susfs>=1.5.3 写，会调两个 1.5.2 还没有的 API；
-      # 这两个动作在 1.5.2 里由 userspace module 完成，内核侧空实现即可。
-      - name: SUSFS 1.5.2 compat stubs
+      # SukiSU builtin 的胶水按更新版 SUSFS 写，1.5.5 里仍缺这两个符号
+      # （susfs_set_batch_sid 在 rules.c 的 >=5.10 分支里，5.4 不会引用；这里给空实现保平安）。
+      # 5.4 也没有 path_umount()（5.9+），SusFS 用它做 try_umount，空实现=功能降级。
+      - name: SUSFS compat stubs
         working-directory: kernel
         run: |
           set -euo pipefail
-          # builtin 分支的构建文件叫 drivers/kernelsu/Makefile（不是 Kbuild！）。
-          # run 41323517291 就是踩了这个坑：新建 Kbuild 会**整体屏蔽** Makefile，
-          # 导致 drivers/kernelsu/built-in.a 为空 → 链接期 ksu_handle_* 全部 undefined。
           test -f drivers/kernelsu/Makefile || { echo "::error::drivers/kernelsu/Makefile 不存在"; exit 1; }
           test ! -f drivers/kernelsu/Kbuild || { echo "::error::drivers/kernelsu/Kbuild 存在，会屏蔽 Makefile"; exit 1; }
-          cat > drivers/kernelsu/ksu_susfs_152_compat.c <<'KSUEOF'
+          cat > drivers/kernelsu/ksu_susfs_compat.c <<'KSUEOF'
           #include <linux/types.h>
           #include <linux/errno.h>
           #include <linux/path.h>
 
-          /* susfs 1.5.2 缺这两个 API（SukiSU builtin 按 >=1.5.3 调用），空实现无语义 */
           void susfs_set_batch_sid(void) { }
           void susfs_parse_priority_app_strings(void) { }
-
-          /* 5.4 没有 path_umount()（5.9+ 才有），susfs_try_umount 用它自动卸载模块路径。
-             与 main 分支 ksu_54_stubs.c 的做法一致：空实现，功能降级但保证能编能启动。 */
           int path_umount(struct path *path, int flags) { return -ENOSYS; }
           KSUEOF
-          echo 'ksu-y += ksu_susfs_152_compat.o' >> drivers/kernelsu/Makefile
+          echo 'ksu-y += ksu_susfs_compat.o' >> drivers/kernelsu/Makefile
           echo "--- Makefile 末尾 ---"
           tail -4 drivers/kernelsu/Makefile
-          echo "ksu-y 行数: $(grep -c '^ksu-y' drivers/kernelsu/Makefile)"
-          grep -q 'ksu-y += ksu_susfs_152_compat.o' drivers/kernelsu/Makefile
+          grep -q 'ksu-y += ksu_susfs_compat.o' drivers/kernelsu/Makefile
       # ================== 官方文档要求的手工 hook ==================
       # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
       #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
@@ -254,7 +262,7 @@ jobs:
           #   builtin 的 Kconfig 只有 KSU / KSU_FEATURE_ADBROOT / KSU_DEBUG / KPM / KSU_SUSFS*，
           #   写不存在的选项会被 olddefconfig 静默丢弃，只会让日志看起来"已生效"。
           #   LLVM_POLLY 必须关（clang-22 Polly ICE，run 41265857877）；DEBUG_INFO 关掉省盘省时。
-          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG -e KSU_SUSFS_OPEN_REDIRECT -d KSU_SUSFS_SUS_MAP
+          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
           if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
             ./scripts/config --file out/.config -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
           fi
@@ -269,7 +277,8 @@ jobs:
           done
           if grep -qx 'CONFIG_KSU_KPROBES_KSUD=y' out/.config; then echo "::error::出现 KSU_KPROBES_KSUD（应仅 main 分支使用）"; exit 1; fi
           grep -qx 'CONFIG_KSU_SUSFS=y' out/.config || { echo "::error::CONFIG_KSU_SUSFS 未打开"; exit 1; }
-          if grep -qx 'CONFIG_KSU_SUSFS_SUS_MAP=y' out/.config; then echo "::error::SUS_MAP 必须关闭（对应 hunk 已剔除）"; exit 1; fi
+          grep -qx 'CONFIG_KSU_SUSFS_SUS_MOUNT=y' out/.config || { echo "::error::SUS_MOUNT 未打开"; exit 1; }
+          if grep -qx 'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y' out/.config; then echo "::error::本树没有 fs/proc/bootconfig.c，该特性必须关闭"; exit 1; fi
           echo "config gates passed"
       - name: Add swap (防 ThinLTO 链接 OOM)
         run: |
