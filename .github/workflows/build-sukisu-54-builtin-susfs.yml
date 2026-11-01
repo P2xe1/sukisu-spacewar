@@ -186,9 +186,34 @@ jobs:
             echo "$f: $(grep -c 'susfs' $f) susfs 挂点"
           done
 
-      # SukiSU builtin 的胶水按更新版 SUSFS 写，1.5.5 里仍缺这两个符号
-      # （susfs_set_batch_sid 在 rules.c 的 >=5.10 分支里，5.4 不会引用；这里给空实现保平安）。
-      # 5.4 也没有 path_umount()（5.9+），SusFS 用它做 try_umount，空实现=功能降级。
+      # ============ 补上 builtin 缺失的 SuSFS 命令通道（本次核心）============
+      # 用户态 ksud 4.3.0 通过 reboot(0xDEADBEEF, 0xFAFAFAFA, cmd, &payload) 下发 SuSFS 命令
+      # （userspace/ksud/src/susfs/abi/syscall.rs）；但 builtin 在 CONFIG_KSU_SUSFS=y 时
+      # 把 ksu_handle_sys_reboot() 换成了只装 fd 的 ksu_supercall_reboot_handler()，
+      # 没有任何代码把 SUSFS_MAGIC 分派到 susfs_add_sus_path()。
+      # 本步骤：
+      #   1) susfs/dispatch/susfs_dispatch.c  → drivers/kernelsu/supercall/susfs_dispatch.c
+      #      实现四参数 ksu_handle_sys_reboot()（与 fs/reboot.c 的 hook 签名一致），
+      #      把 ksud 的 payload（末尾带 err、字段顺序不同）逐字段映射到 v1.5.5 的
+      #      st_susfs_*；未实现的命令不写 err，ksud 会把 126 当作"不支持，跳过"。
+      #   2) susfs.c/susfs.h 的公开 API 去掉 __user、copy_from_user→memcpy，
+      #      让内核态可以直接调用（否则 access_ok 直接 -EFAULT）。
+      #   3) 把 dispatch 对象挂进 drivers/kernelsu/Makefile 的 ksu-y。
+      - name: Wire SuSFS reboot dispatcher into builtin (missing command channel)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/tools/patch_susfs_for_builtin.py" . "$GITHUB_WORKSPACE/susfs/dispatch/susfs_dispatch.c"
+          echo "--- 分派器检查 ---"
+          grep -n "KSU_SUSFS_MAGIC" drivers/kernelsu/supercall/susfs_dispatch.c
+          grep -n "int ksu_handle_sys_reboot" drivers/kernelsu/supercall/susfs_dispatch.c
+          grep -n "supercall/susfs_dispatch.o" drivers/kernelsu/Makefile
+          grep -c "memcpy(&info, user_info" fs/susfs.c
+          ! grep -q "copy_from_user(&info, user_info" fs/susfs.c
+
+      # builtin 的胶水还引用两个 1.5.5 没有的符号（susfs_set_batch_sid 只在 rules.c 的
+      # >=5.10 分支里出现，5.4 不编译；pkg_observer 的 priority_app 需要它存在），
+      # 以及 5.4 没有 path_umount()（5.9+ 才有，susfs_try_umount 用它做自动卸载）。
       - name: SUSFS compat stubs
         working-directory: kernel
         run: |
@@ -205,9 +230,8 @@ jobs:
           int path_umount(struct path *path, int flags) { return -ENOSYS; }
           KSUEOF
           echo 'ksu-y += ksu_susfs_compat.o' >> drivers/kernelsu/Makefile
-          echo "--- Makefile 末尾 ---"
-          tail -4 drivers/kernelsu/Makefile
           grep -q 'ksu-y += ksu_susfs_compat.o' drivers/kernelsu/Makefile
+          echo "--- Makefile 末尾 ---"; tail -4 drivers/kernelsu/Makefile
       # ================== 官方文档要求的手工 hook ==================
       # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
       #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
@@ -262,7 +286,7 @@ jobs:
           #   builtin 的 Kconfig 只有 KSU / KSU_FEATURE_ADBROOT / KSU_DEBUG / KPM / KSU_SUSFS*，
           #   写不存在的选项会被 olddefconfig 静默丢弃，只会让日志看起来"已生效"。
           #   LLVM_POLLY 必须关（clang-22 Polly ICE，run 41265857877）；DEBUG_INFO 关掉省盘省时。
-          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_OPEN_REDIRECT -d KSU_SUSFS_SUS_MAP -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
           if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
             ./scripts/config --file out/.config -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
           fi
