@@ -74,6 +74,18 @@ REBOOT_HOOK = """#ifdef CONFIG_KSU
 
 """
 
+# init.rc 注入的第二半：ksu_handle_vfs_fstat 把 init.rc 的 st_size 加上 ksu_rc_len，
+# 否则 init 按 fstat 得到的长度读完就停，永远不会读到 EOF，也就永远拿不到追加的那 355 字节。
+# 本树（sm7325 5.4）没有 int vfs_fstat( 的定义，fstat 全部走 vfs_statx_fd()：
+#   fs/stat.c: SYSCALL_DEFINE2(newfstat) -> vfs_fstat -> vfs_statx_fd()
+# 依据：SukiSU-Ultra builtin runtime/ksud.c: ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr)
+FSTAT_HOOK = """#ifdef CONFIG_KSU
+\textern void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);
+\tksu_handle_vfs_fstat(fd, &stat->size);
+#endif
+
+"""
+
 PATCHES = [
     ("fs/exec.c",
      "static int do_execveat_common(int fd, struct filename *filename,",
@@ -87,6 +99,10 @@ PATCHES = [
      "int vfs_statx(int dfd, const char __user *filename, int flags,",
      "\n\tif ((flags & ~(AT_SYMLINK_NOFOLLOW",
      STAT_HOOK, "ksu_handle_stat @ vfs_statx"),
+    ("fs/stat.c",
+     "int vfs_statx_fd(unsigned int fd, struct kstat *stat,",
+     "\t\tfdput(f);\n",
+     FSTAT_HOOK, "ksu_handle_vfs_fstat @ vfs_statx_fd (init.rc size 注入)"),
     ("fs/read_write.c",
      "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)",
      "\n\tif (!(file->f_mode & FMODE_READ))",
@@ -101,13 +117,14 @@ PATCHES = [
      REBOOT_HOOK, "ksu_handle_sys_reboot @ reboot syscall"),
 ]
 
-SYMBOLS = {
-    "fs/exec.c": "ksu_handle_execveat(&fd",
-    "fs/open.c": "ksu_handle_faccessat(&dfd",
-    "fs/stat.c": "ksu_handle_stat(&dfd",
-    "fs/read_write.c": "ksu_handle_vfs_read(&file",
-    "kernel/reboot.c": "ksu_handle_sys_reboot(magic1",
-}
+SYMBOLS = [
+    ("fs/exec.c", "ksu_handle_execveat(&fd"),
+    ("fs/open.c", "ksu_handle_faccessat(&dfd"),
+    ("fs/stat.c", "ksu_handle_stat(&dfd"),
+    ("fs/stat.c", "ksu_handle_vfs_fstat(fd"),
+    ("fs/read_write.c", "ksu_handle_vfs_read(&file"),
+    ("kernel/reboot.c", "ksu_handle_sys_reboot(magic1"),
+]
 
 
 def main() -> int:
@@ -144,11 +161,11 @@ def main() -> int:
     if rc:
         return rc
 
-    for rel, sym in SYMBOLS.items():
+    for rel, sym in SYMBOLS:
         if sym not in (root / rel).read_text(encoding="utf-8", errors="surrogateescape"):
             print(f"FAIL {rel}: 插入后仍找不到 {sym}")
             return 1
-    print("ALL MANUAL HOOKS APPLIED (execveat/vfs_read/sys_read/reboot/faccessat/stat)")
+    print("ALL MANUAL HOOKS APPLIED (execveat/vfs_read/sys_read/reboot/faccessat/stat/vfs_fstat)")
     return 0
 
 

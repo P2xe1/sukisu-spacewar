@@ -152,16 +152,18 @@ jobs:
       # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
       #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
       # 这里用 python 精确插入并断言锚点，锚点找不到直接 fail（宁可 10 秒失败，不要 37 分钟白编）
-      - name: Apply manual hooks (execveat / faccessat / newfstatat)
+      - name: Apply manual hooks (execveat / faccessat / newfstatat / vfs_statx_fd)
         working-directory: kernel
         run: |
-          # 6 处 hook：do_execveat_common / do_faccessat / vfs_statx / vfs_read / read syscall / reboot syscall
-          # 签名取自 builtin 源码，锚点不匹配立即失败（已在真实内核源上本地验证通过）。
+          # 7 处 hook：do_execveat_common / do_faccessat / vfs_statx / vfs_statx_fd / vfs_read / read syscall / reboot syscall
+          # vfs_statx_fd 是 init.rc 注入的第二半：把 init.rc 的 st_size 加 ksu_rc_len，
+          # 否则 init 按 fstat 的长度读完就停，读不到 EOF，追加的 355 字节永远不生效。
           python3 "$GITHUB_WORKSPACE/tools/apply_ksu_hooks.py" .
           echo "--- 插入结果 ---"
           grep -n -B1 -A4 'ksu_handle_execveat(&fd' fs/exec.c
           grep -n -B1 -A4 'ksu_handle_faccessat(&dfd' fs/open.c
           grep -n -B1 -A4 'ksu_handle_stat(&dfd' fs/stat.c
+          grep -n -B1 -A4 'ksu_handle_vfs_fstat(fd' fs/stat.c
           grep -n -B1 -A4 'ksu_handle_sys_read(fd' fs/read_write.c
           grep -n -B1 -A4 'ksu_handle_sys_reboot(magic1' kernel/reboot.c
 
@@ -180,6 +182,17 @@ jobs:
           echo "--- 补丁结果 ---"
           grep -n -B1 -A1 'KSU_54_NO_CLKSRC_VDSO_MODE' drivers/kernelsu/extension/cpu_spoof.c || true
           grep -n -B1 -A1 'KSU_54_SUSFS_OFF_PKG_OBSERVER' drivers/kernelsu/manager/pkg_observer.c || true
+
+      # 真机实证（run 41297910790）：init.rc 注入打到了 ksu_install_rc_hook，
+      # 但从未走到 read_proxy/read_iter_proxy 的 append 分支，init 也从未 exec ksud，
+      # 于是 post-fs-data（=模块合并=Zygisk Next 启动=LSPosed 激活）整条链断掉。
+      # 这里加日志定位 + 内核兜底拉起，两条腿走路。
+      - name: Harden KernelSU boot chain (rc-injection logs + kernel-side ksud spawn)
+        working-directory: kernel
+        run: |
+          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_boot_hooks.py" .
+          echo "--- 兜底插入点 ---"
+          grep -n -B2 -A8 'KSU_BOOT54_UMH' drivers/kernelsu/runtime/ksud.c
       - name: Configure
         working-directory: kernel
         run: |
@@ -285,10 +298,16 @@ jobs:
           if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
           echo "== 6) System.map 必须含 builtin 链路关键符号（证明 hook 真进了内核）=="
           for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read ksu_handle_sys_read ksu_handle_sys_reboot \
-                     ksu_handle_faccessat ksu_handle_stat ksu_vfs_read_hook; do
+                     ksu_handle_faccessat ksu_handle_stat ksu_handle_vfs_fstat ksu_vfs_read_hook; do
             grep -qw "$sym" out/System.map || { echo "::error::System.map 缺 $sym"; exit 1; }
           done
           echo "builtin 符号齐全"
+
+          echo "== 7) boot 链加固确实编进去了（pr_info 字面量在 .rodata 里）=="
+          for s in KSU_BOOT54_UMH KSU_BOOT54_RCLOG; do
+            strings "$IMG" | grep -q "$s" || { echo "::error::Image 里没有 $s（patch_ksu_boot_hooks.py 没生效）"; exit 1; }
+          done
+          echo "boot 链加固标记齐全"
 
           echo "ALL ABI GATES PASSED (toolchain: ${TC_VERSION:-unknown})"
 
