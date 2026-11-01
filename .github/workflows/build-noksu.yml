@@ -1,0 +1,131 @@
+name: Build CONTROL kernel for spacewar (no KSU)
+
+on:
+  workflow_dispatch:
+
+env:
+  KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
+  KERNEL_SHA: 2d57aeab5000ae03b666b7eedd3e841f8519574f   # 与手机上 5.4.302-qgki-g2d57aeab5000 完全一致的提交
+  DEFCONFIG: vendor/lahaina-qgki_defconfig
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout kernel at exact commit
+        run: |
+          git clone --filter=blob:none --no-checkout "https://github.com/${KERNEL_REPO}.git" kernel
+          cd kernel
+          git checkout "${KERNEL_SHA}"
+          git log -1 --format='%H %ad %s'
+          grep -E 'CONFIG_LOCALVERSION' "arch/arm64/configs/${DEFCONFIG}"
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
+            zip unzip cpio rsync python3 python3-pip curl git
+
+      - name: Toolchain (system clang-18 + lld-18, fast path)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18 libclang-18-dev 2>/dev/null || \
+          sudo apt-get install -y -qq clang lld llvm
+          mkdir -p "$HOME/tc/bin"
+          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
+            src=$(command -v "${t}-18" || command -v "$t")
+            [ -n "$src" ] && ln -sf "$src" "$HOME/tc/bin/$t"
+          done
+          "$HOME/tc/bin/clang" --version | head -2
+          "$HOME/tc/bin/ld.lld" --version | head -1
+          echo "$HOME/tc/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        working-directory: kernel
+        run: |
+          make -s ARCH=arm64 O=out "${DEFCONFIG}"
+          ./scripts/config --file out/.config \
+            -d KSU \
+            -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE \
+            -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
+            -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE \
+            -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_SPI \
+            -d EFI -d EFI_STUB
+          make -s ARCH=arm64 O=out olddefconfig
+          grep -E '^CONFIG_(KSU|KALLSYMS|KPROBES|LTO|DEBUG_INFO)' out/.config
+
+      - name: Add swap (防 ThinLTO 链接 OOM)
+        run: |
+          if swapon --show | grep -q .; then
+            echo "swap already present"; free -h
+          else
+            SW="/home/runner/extraswap"
+            sudo fallocate -l 12G "$SW" || sudo dd if=/dev/zero of="$SW" bs=1M count=12288
+            sudo chmod 600 "$SW" && sudo mkswap "$SW" && sudo swapon "$SW"
+            free -h
+          fi
+      - name: Free runner disk (clang SIGABRT 134 = 磁盘写满)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          sudo apt-get clean
+          df -h /
+      - name: Drop synaptics_dsx from build (clang 22 SIGABRT on this driver)
+        working-directory: kernel
+        run: |
+          sed -i 's|^obj-$(CONFIG_TOUCHSCREEN_SYNAPTICS_DSX).*|# &|' drivers/input/touchscreen/Makefile
+          grep -n synaptics drivers/input/touchscreen/Makefile || true
+
+      - name: Add linux/pgtable.h shim (5.4 kernel lacks this header)
+        working-directory: kernel
+        run: |
+          mk() { f=$1; guard=$2; inc=$3; if [ ! -f "$f" ]; then printf "#ifndef $guard\n#define $guard\n#include <$inc>\n#endif\n" > "$f"; echo "shim: $f -> $inc"; fi; }
+          mk include/linux/pgtable.h   _LINUX_PGTABLE_H_SHIM   asm/pgtable.h
+          mk include/linux/minmax.h    _LINUX_MINMAX_H_SHIM    linux/kernel.h
+          mk include/linux/cleanup.h   _LINUX_CLEANUP_H_SHIM   linux/compiler.h
+          ls -l include/linux/pgtable.h include/linux/minmax.h
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          clang --version | head -1
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            HOSTCC=gcc HOSTCXX=g++ \
+            KCFLAGS="-DTWA_RESUME=1 -DTWA_NOWAIT=2 -include linux/sched/task.h -include linux/sched/signal.h -Wno-error=macro-redefined -Wno-macro-redefined -Wno-error=incompatible-function-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration"
+          ls -l out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m3 -E '5\.4\.302-qgki' || true
+
+      - name: Verify vermagic matches device
+        working-directory: kernel
+        run: |
+          VM=$(strings out/arch/arm64/boot/Image | grep -m1 -oE '5\.4\.302-qgki-g[0-9a-f]+' || true)
+          echo "vermagic=$VM"
+          test "$VM" = "5.4.302-qgki-g2d57aeab5000"
+
+      - name: Upload Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-sukisu-spacewar
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/System.map
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
