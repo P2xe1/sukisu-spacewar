@@ -136,70 +136,51 @@ def patch_pkg_observer(root: pathlib.Path, log):
 
 
 def patch_rules_after_policy(root: pathlib.Path, log):
-    """5.4 的 SELinux 规则时序修复（workqueue 版）。
+    """5.4 SELinux 规则应用时机补丁：在 init 读 init.rc 处再 apply 一次。
 
-    真机证据链（pstore + ignore_loglevel）：
-      [1.285] KernelSU: apply_kernelsu_rules: type: policy_rwlock     <- init second_stage
-      [1.311] selinux: Loaded file context from: ...                  <- 策略更晚才 load
-      [3.436] KernelSU: on_post_fs_data!                              <- ksud 已在跑
-      [40.67] KernelSU: do_execveat_common su->sh!
-      [40.67] avc: denied { use } scontext=u:r:su:s0 tcontext=u:r:adbd:s0 tclass=fd permissive=0
-    5.4 走 stop_machine + 全局 policydb，apply 时 policydb 还是空的 → 规则全打空。
-
-    ⚠️ 第一版直接在 execve 路径里同步再调 apply_kernelsu_rules()，run 41288183918 刷入后
-       设备没进 Android（ABL 退回 fastboot）——因为 5.4 路径里有 stop_machine()，在 exec 上下文
-       里同步调用会卡死。改成 workqueue：zygote exec 时 schedule 一次，内核线程里再 apply。
+    真机 pstore 时间线（ignore_loglevel 重打包后可得）：
+      [1.215] init: Opening SELinux policy
+      [1.231] SELinux: policy capability ...                       <- security_load_policy 完成
+      [1.284] selinux: Loaded file context from ...                <- init 读 file_contexts
+      [1.285] KernelSU: apply_kernelsu_rules: type: policy_rwlock  <- 首次 apply
+      [1.338] KernelSU: read init.rc, comm: init, rc_count: 355    <- sys_read hook（策略已就绪）
+    现象：首次 apply 之后 u:r:su:s0 仍 enforcing（avc ... permissive=0）。
+    v1（exec 路径里同步 stop_machine）刷成不可启动；v2（workqueue）有一次进 fastboot 的记录。
+    v3 只在 init 读 init.rc 的上下文里补一次（与首次 apply 同类上下文），不引入 stop_machine/workqueue。
     """
-    p = root / "drivers" / "kernelsu" / "runtime" / "ksud.c"
-    if not p.is_file():
-        log.append(f"FAIL runtime/ksud.c 不存在: {p}")
+    ksud = root / "drivers" / "kernelsu" / "runtime" / "ksud.c"
+    if not ksud.is_file():
+        log.append("FAIL 找不到 runtime/ksud.c")
         return 1
-    src = p.read_text(encoding="utf-8", errors="surrogateescape")
+    src = ksud.read_text(encoding="utf-8", errors="surrogateescape")
     if MARK_RULES in src:
-        log.append("SKIP runtime/ksud.c 已打过规则时序补丁")
+        log.append("SKIP runtime/ksud.c 已打过规则时机补丁")
         return 0
 
-    helper = (
-        "/* {m}: 5.4 的 apply_kernelsu_rules() 内含 stop_machine()，不能在 execve 路径同步调用\n"
-        " * （否则卡死启动）。改为投递 workqueue，待 zygote 起来、SELinux 策略 load 完再 apply。\n"
-        " * 依据：init second_stage 时 policydb 仍为空，规则会全部打在空表上。 */\n"
-        "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)\n"
-        "#include <linux/workqueue.h>\n"
-        "static void ksu_54_rules_work_fn(struct work_struct *w) {{ (void)w; apply_kernelsu_rules(); }}\n"
-        "static DECLARE_WORK(ksu_54_rules_work, ksu_54_rules_work_fn);\n"
-        "static void ksu_54_schedule_rules_apply(void)\n"
-        "{{\n"
-        "    static bool ksu_54_queued;\n"
-        "    if (!ksu_54_queued) {{\n"
-        "        ksu_54_queued = true;\n"
-        "        schedule_work(&ksu_54_rules_work);\n"
-        "    }}\n"
-        "}}\n"
-        "#endif\n"
-    ).format(m=MARK_RULES)
-
-    # 1) ksud.c 自己不带 #include（靠 ksu_main.c 的 Unity Build 前缀），
-    #    所以 helper 直接放文件最前面；此时 selinux.h 等声明已在同一 TU 里可见。
-    src = helper + "\n" + src
-
-    # 2) 每处 on_post_fs_data() 之前换成 schedule
-    pat = re.compile(r"(?m)^([ \t]*)on_post_fs_data\(\);[ \t]*$")
-    hits = pat.findall(src)
-    if not hits:
-        log.append("FAIL runtime/ksud.c 找不到 on_post_fs_data(); 锚点")
+    bs = chr(92)
+    anchor = 'pr_info("read init.rc, comm: %s, rc_count: %zu' + bs + 'n", current->comm, ksu_rc_len);'
+    if src.count(anchor) != 1:
+        log.append("FAIL ksud.c 里 init.rc 锚点出现 %d 次（期望 1）" % src.count(anchor))
         return 1
-    block = (
-        "{ind}#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)\n"
-        "{ind}ksu_54_schedule_rules_apply();\n"
-        "{ind}#endif\n"
-        "{ind}on_post_fs_data();"
-    )
-    src, n = pat.subn(lambda m: block.format(ind=m.group(1)), src)
-    if n == 0:
-        log.append("FAIL runtime/ksud.c 规则时序补丁未写入")
-        return 1
-    p.write_text(src, encoding="utf-8", errors="surrogateescape")
-    log.append(f"OK   runtime/ksud.c: workqueue 版规则补丁（{n} 处 on_post_fs_data 前 schedule）")
+
+    lines = [
+        anchor,
+        "",
+        "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)",
+        "    /* " + MARK_RULES + ": init 读 init.rc 发生在 security_load_policy() 之后，",
+        "     * 这里再应用一次内核侧规则（首次 apply 在 init second_stage exec，未落到生效的 policydb）。 */",
+        "    {",
+        "        static bool ksu_54_rules_applied;",
+        "        if (!ksu_54_rules_applied) {",
+        "            ksu_54_rules_applied = true;",
+        "            apply_kernelsu_rules();",
+        "        }",
+        "    }",
+        "#endif",
+    ]
+    src = src.replace(anchor, "\n".join(lines), 1)
+    ksud.write_text(src, encoding="utf-8", errors="surrogateescape")
+    log.append("OK   runtime/ksud.c: 读 init.rc 处补 apply_kernelsu_rules()")
     return 0
 
 def main() -> int:
