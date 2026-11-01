@@ -13,12 +13,12 @@ env:
   KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
   KERNEL_SHA: 2d57aeab5000ae03b666b7eedd3e841f8519574f   # 与手机上 5.4.302-qgki-g2d57aeab5000 完全一致的提交
   DEFCONFIG: vendor/lahaina-qgki_defconfig
-  # vermagic 必须逐字节等于 stock。注意内核 scripts/setlocalversion 的坑：
-  #   即使 CONFIG_LOCALVERSION_AUTO=n，只要 LOCALVERSION 不是“已设置的 make 变量”，
-  #   它仍会追加 scm_version --short 的后缀（不在 tag 上 → '+'；树脏 → '-dirty'）。
-  # 实测 run 41267417288 得到 5.4.302-qgki-g2d57aeab5000+ ，于是闸门在 17 分钟后拦下。
-  # 正解：make 命令行显式传 LOCALVERSION，这一条同时抑制 '+' 和 '-dirty'。
-  KERNEL_LOCALVERSION: "-qgki-g2d57aeab5000"
+  # vermagic 必须逐字节等于 stock。本树 Makefile 的 kernelrelease =
+  #     KERNELVERSION  +  "scripts/setlocalversion 的输出"
+  # 也就是 -qgki 与 -g<sha>/-dirty 全由那个脚本自己拼，改 CONFIG_LOCALVERSION 或传 LOCALVERSION 都不够：
+  #   实测 run 41267417288 → ...-g2d57aeab5000+（闸门拦下）
+  #   实测 run 41270710133（make 传 LOCALVERSION）→ ...-qgki-...-g2d57aeab5000-dirty（是追加，不是替换）
+  # 正解：直接钉死 scripts/setlocalversion 的输出（见 "Pin UTS release" 步骤）。
   KERNEL_RELEASE: "5.4.302-qgki-g2d57aeab5000"
   CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
 
@@ -54,7 +54,7 @@ jobs:
             # 主路径：git partial clone + sparse-checkout。走 git 协议、可增量、可校验；
             # gerrit 的 +archive 是“动态打包 + 无 Content-Length”，断流即废（历史故障根因之一）。
             rm -rf "$HOME/tc/repo"
-            if git clone --filter=blob:none --no-checkout --depth 1 -b android17-release \
+            if timeout 900 git clone --filter=blob:none --no-checkout --depth 1 -b android17-release \
                  https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 "$HOME/tc/repo"; then
               ( cd "$HOME/tc/repo" \
                 && git sparse-checkout init --cone \
@@ -90,6 +90,21 @@ jobs:
           ls drivers/kernelsu | head
           grep -n kernelsu drivers/Makefile
 
+      # ── release 钉死：唯一可靠的控制点是 scripts/setlocalversion 本身 ──
+      # 本树 kernelrelease = KERNELVERSION + "setlocalversion 的输出"；该脚本自行拼
+      #   CONFIG_LOCALVERSION(-qgki) + LOCALVERSION + scm(-g<sha> 或 -dirty)，
+      # 只要树是脏的就一定带 -dirty（SukiSU setup.sh 与 seds 都会弄脏）。换成固定输出即与工作树彻底解耦。
+      - name: Pin UTS release (replace setlocalversion output)
+        working-directory: kernel
+        run: |
+          cat > scripts/setlocalversion <<'SETLOCAL'
+          #!/bin/sh
+          # pinned for spacewar / PixelOS A17: 与 stock 内核 release 完全一致
+          printf '%s' "-qgki-g2d57aeab5000"
+          SETLOCAL
+          chmod +x scripts/setlocalversion
+          echo "setlocalversion -> $(./scripts/setlocalversion)"
+
       - name: Configure
         working-directory: kernel
         run: |
@@ -102,7 +117,6 @@ jobs:
             -e KSU -e KSU_MANUAL_SU -e KALLSYMS -e KALLSYMS_ALL -e KPROBES -e KPROBE_EVENTS \
             -d KSU_DEBUG -e KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
-            -d LOCALVERSION_AUTO --set-str LOCALVERSION "${KERNEL_LOCALVERSION}" \
             -d LLVM_POLLY
           # LLVM_POLLY 必须关：clang-22 的 Polly pass 在本树上直接 ICE（run 41265857877 实证）：
           #   Assertion "!is_error()" failed at polly/lib/External/isl/isl-noexceptions.h:78
@@ -111,11 +125,9 @@ jobs:
           # 历史误判：当初把这当成 "clang 22 编 synaptics_dsx_fw_update.o 崩溃"，于是裁驱动、再退回 clang-18、
           # 再关 LTO → 把 vendor 模块 ABI 全废掉。真凶是 Polly。Polly 只是代码生成优化，关掉不影响导出符号/CRC/vermagic。
           # vermagic 必须逐字节等于 5.4.302-qgki-g2d57aeab5000。
-          # 关键点：只改 .config 不够！scripts/setlocalversion 在 CONFIG_LOCALVERSION_AUTO=n 的 else 分支里，
-          # 只要 LOCALVERSION 不是“已设置的 make 变量”，就会追加 scm_version --short 的后缀：
-          #   不在 tag 上 → '+'（run 41267417288 实测得到 ...-g2d57aeab5000+）
-          #   工作树脏  → '-dirty'
-          # 因此必须 make 命令行显式带 LOCALVERSION="${KERNEL_LOCALVERSION}"（见下面每个 make 与 pre-check/build）。
+          # 只改 .config / 传 LOCALVERSION 都不够：本树的 release 由 scripts/setlocalversion 拼接，
+          # 脏树必然带后缀（实测：'+' 与 '-g<sha>-dirty' 两种都出现过）。已在上面 "Pin UTS release"
+          # 把它换成固定输出，这里再用 kernelrelease 做早失败断言，避免浪费 17 分钟编译。
           if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
             echo "== drop_synaptics=1：关掉本机不用的 Synaptics 驱动（ABI 安全）=="
             ./scripts/config --file out/.config \
@@ -128,7 +140,7 @@ jobs:
           echo "--- ABI 关键项（必须与 stock 一致）---"
           grep -E '^CONFIG_(LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_FORCE_LOAD|MODULE_SIG|EFI|LOCALVERSION|TOUCHSCREEN_FTS|QTI_BATTERY_CHARGER|QTI_PMIC_GLINK)' out/.config || true
           echo "--- 早失败闸门：kernelrelease 必须在编译前就对 =="
-          REL=$(make -s ARCH=arm64 O=out LOCALVERSION="${KERNEL_LOCALVERSION}" kernelrelease)
+          REL=$(make -s ARCH=arm64 O=out kernelrelease)
           echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
           [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::kernelrelease=$REL ≠ ${KERNEL_RELEASE}，不要浪费 17 分钟编译"; exit 1; }
           echo "--- KSU 项 ---"
@@ -194,16 +206,16 @@ jobs:
         working-directory: kernel
         run: |
           export PATH="$HOME/tc/bin:$PATH"
-          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 LOCALVERSION="${KERNEL_LOCALVERSION}" prepare
-          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 LOCALVERSION="${KERNEL_LOCALVERSION}" CC=clang LD=ld.lld AR=llvm-ar security/selinux/ || true
-          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 LOCALVERSION="${KERNEL_LOCALVERSION}" \
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 prepare
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar security/selinux/ || true
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             drivers/kernelsu/
       - name: Build kernel
         working-directory: kernel
         run: |
           clang --version | head -1
-          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 LOCALVERSION="${KERNEL_LOCALVERSION}" \
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             HOSTCC=gcc HOSTCXX=g++
           ls -l out/arch/arm64/boot/Image
@@ -223,13 +235,13 @@ jobs:
           REL=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)
           echo "UTS_RELEASE=$REL"
           if [ "$REL" != "$EXPECT" ]; then
-            echo "::error::UTS_RELEASE=$REL ≠ $EXPECT；后缀 '+'/'-dirty' 都来自 scripts/setlocalversion（make 必须带 LOCALVERSION=）"
+            echo "::error::UTS_RELEASE=$REL ≠ $EXPECT；后缀 '+'/'-dirty' 来自 scripts/setlocalversion，检查「Pin UTS release」是否生效"
             exit 1
           fi
 
           echo "== 2) Image 内不许出现 -dirty =="
           if strings "$IMG" | grep -q -- '-dirty'; then
-            echo "::error::Image 带 -dirty：CONFIG_LOCALVERSION_AUTO 未关闭"
+            echo "::error::Image 带 -dirty：scripts/setlocalversion 未被钉死"
             exit 1
           fi
           strings "$IMG" | grep -q "$EXPECT" || { echo "::error::Image 内没有 $EXPECT"; exit 1; }
