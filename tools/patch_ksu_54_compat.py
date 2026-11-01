@@ -183,6 +183,47 @@ def patch_rules_after_policy(root: pathlib.Path, log):
     log.append("OK   runtime/ksud.c: 读 init.rc 处补 apply_kernelsu_rules()")
     return 0
 
+def patch_rules_simple_body(root: pathlib.Path, log):
+    """把 apply_kernelsu_rules() 的 <5.10 分支换成上游 v0.9.5 的写法（RCU + 直接改 policydb）。
+
+    依据：KernelSU v0.9.5 / SukiSU 上游 rules.c 对非 GKI 内核就是
+        rcu_read_lock(); db = &selinux_state.ss->policydb; apply_fn(db); rcu_read_unlock();
+    没有 write_lock / set_cpus_allowed_ptr / sched_setscheduler 这一套；
+    本树 security/selinux/ss/services.c 也确认活策略就是 selinux_state.ss->policydb。
+    本机实测：现有带锁版本 apply 后 u:r:su:s0 仍 enforcing，故回到上游写法。
+    """
+    rules = root / "drivers" / "kernelsu" / "selinux" / "rules.c"
+    if not rules.is_file():
+        log.append("FAIL 找不到 selinux/rules.c")
+        return 1
+    src = rules.read_text(encoding="utf-8", errors="surrogateescape")
+    if "KSU_54_RULES_SIMPLE" in src:
+        log.append("SKIP rules.c 已换成上游简化写法")
+        return 0
+
+    start = src.find("    cpumask_t old_mask;")
+    end_marker = "    reset_avc_cache();\n#endif"
+    end = src.find(end_marker)
+    if start < 0 or end < 0 or end <= start:
+        log.append("FAIL rules.c 找不到 <5.10 分支边界")
+        return 1
+    body = (
+        "    /* KSU_54_RULES_SIMPLE: 与上游 v0.9.5 非 GKI 写法一致，RCU 下直接改活 policydb；\n"
+        "     * 不再使用 write_lock + set_cpus_allowed_ptr + sched_setscheduler 的组合。 */\n"
+        "    rcu_read_lock();\n"
+        "    db = get_policydb();\n"
+        "    if (db)\n"
+        "        apply_kernelsu_rules_fn((void *)db);\n"
+        "    rcu_read_unlock();\n"
+        "    smp_mb();\n"
+        "    reset_avc_cache();\n"
+        "#endif"
+    )
+    src = src[:start] + body + src[end + len(end_marker):]
+    rules.write_text(src, encoding="utf-8", errors="surrogateescape")
+    log.append("OK   rules.c: <5.10 分支改为上游 RCU 直接写入")
+    return 0
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
@@ -198,6 +239,7 @@ def main() -> int:
     rc |= rc_clk
     rc |= patch_pkg_observer(root, log)
     rc |= patch_rules_after_policy(root, log)
+    rc |= patch_rules_simple_body(root, log)
     for line in log:
         print(line)
     if rc:
