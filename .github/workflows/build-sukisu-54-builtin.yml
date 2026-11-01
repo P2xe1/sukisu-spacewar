@@ -138,6 +138,22 @@ jobs:
           grep -n -B1 -A4 'ksu_handle_stat(&dfd' fs/stat.c
           grep -n -B1 -A4 'ksu_handle_sys_read(fd' fs/read_write.c
           grep -n -B1 -A4 'ksu_handle_sys_reboot(magic1' kernel/reboot.c
+
+      # ================== 5.4 兼容补丁（run 41282456542 第 13 步实证的两处编译错误） ==================
+      # 官方集成页："非 GKI 内核高度碎片化，缺乏通用构建方法"，需按目标树实际内容适配。
+      #   1) builtin/extension/cpu_spoof.c 写 (*curr_clocksource)->vdso_clock_mode，
+      #      该字段 5.5+ 才有；本树 include/linux/clocksource.h 无此成员 → 用 >=5.5 守卫跳过。
+      #   2) builtin/manager/pkg_observer.c 调 susfs_parse_priority_app_strings()，
+      #      该符号来自 SUSFS 的**内核侧**集成；CONFIG_KSU_SUSFS=n 时既无声明也无定义
+      #      → 用 #ifdef CONFIG_KSU_SUSFS 包住（脚本会先探测 clocksource.h，vendor 若已
+      #      backport 该字段则自动跳过第 1 项，不写死版本假设）。
+      - name: Patch SukiSU for 5.4 (clocksource vdso_clock_mode / susfs-off)
+        working-directory: kernel
+        run: |
+          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_54_compat.py" .
+          echo "--- 补丁结果 ---"
+          grep -n -B1 -A1 'KSU_54_NO_CLKSRC_VDSO_MODE' drivers/kernelsu/extension/cpu_spoof.c || true
+          grep -n -B1 -A1 'KSU_54_SUSFS_OFF_PKG_OBSERVER' drivers/kernelsu/manager/pkg_observer.c || true
       - name: Configure
         working-directory: kernel
         run: |
