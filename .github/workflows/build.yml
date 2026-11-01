@@ -95,7 +95,14 @@ jobs:
             -e KSU -e KSU_MANUAL_SU -e KALLSYMS -e KALLSYMS_ALL -e KPROBES -e KPROBE_EVENTS \
             -d KSU_DEBUG -e KSU_DISABLE_MANAGER -d KSU_DISABLE_POLICY \
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
-            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-qgki-g2d57aeab5000"
+            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-qgki-g2d57aeab5000" \
+            -d LLVM_POLLY
+          # LLVM_POLLY 必须关：clang-22 的 Polly pass 在本树上直接 ICE（run 41265857877 实证）：
+          #   Assertion "!is_error()" failed at polly/lib/External/isl/isl-noexceptions.h:78
+          #   polly::IslScheduleOptimizerPass::run()  -> exit 134
+          #   受害者：net/ipv4/udp_tunnel_nic.c、drivers/staging/qcacld-3.0 .../reg_build_chan_list.c
+          # 历史误判：当初把这当成 "clang 22 编 synaptics_dsx_fw_update.o 崩溃"，于是裁驱动、再退回 clang-18、
+          # 再关 LTO → 把 vendor 模块 ABI 全废掉。真凶是 Polly。Polly 只是代码生成优化，关掉不影响导出符号/CRC/vermagic。
           # vermagic 必须逐字节等于 5.4.302-qgki-g2d57aeab5000：
           #   stock 用 CONFIG_LOCALVERSION="-qgki" + LOCALVERSION_AUTO 得到 -g<sha>，
           #   这里树是 dirty 的（sed/新增文件），AUTO 会追加 -dirty → 模块全灭。

@@ -76,7 +76,12 @@ jobs:
             -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED \
             -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE \
             -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_SPI \
-            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-qgki-g2d57aeab5000"
+            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-qgki-g2d57aeab5000" \
+            -d LLVM_POLLY
+          # LLVM_POLLY 必须关：clang-22 的 Polly pass 在本树上 ICE
+          #   Assertion "!is_error()" failed (isl-noexceptions.h:78) in IslScheduleOptimizerPass
+          #   udp_tunnel_nic.c / qcacld reg_build_chan_list.c 卒 → exit 134
+          # 纯代码生成优化，关掉不影响 ABI（导出符号/CRC/vermagic 均不变）。
           make -s ARCH=arm64 O=out olddefconfig
           echo "--- ABI 关键项 ---"
           grep -E '^CONFIG_(LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_FORCE_LOAD|MODULE_SIG|EFI|LOCALVERSION)' out/.config || true
