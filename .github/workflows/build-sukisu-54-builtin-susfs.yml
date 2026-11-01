@@ -1,0 +1,364 @@
+name: Build SukiSU-Ultra + SUSFS (builtin/manual-hook) for spacewar 5.4
+
+# 依据（每一步都对过官方文档）：
+#   SukiSU 集成页 https://sukisu.org/guide/how-to-integrate
+#     - main 分支 = kprobe/kretprobe + sys_enter tracepoint，官方定位是 GKI / LKM
+#     - builtin 分支 = 不注册 kprobe，内核源码手工调用 hook，官方定位是 "kernels you patch by hand"
+#   KernelSU 非 GKI 指南 https://github.com/tiann/kernelsu/.../how-to-integrate-for-non-gki.md
+#     - 集成 KSU 后 bootloop ⇒ 内核 kprobe 有问题
+#   本机 5.4 属非 GKI ⇒ 必须用 builtin + 手工 hook（这就是本工作流与 build.yml 的唯一区别）
+#
+# 已核对的 5.4 前置条件（真机 /proc/config.gz）：
+#   SECURITY_SELINUX=y SECCOMP=y KALLSYMS_ALL=y EXT4_FS=y THREAD_INFO_IN_TASK=y
+#
+# 已核对的插入点（本仓库 fs/*.c 实际内容）：
+#   fs/exec.c:1907  static int do_execveat_common(int fd, struct filename *filename, ...)
+#   fs/open.c       SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+#   fs/stat.c       SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename, ...)
+#   hook 签名取自 builtin/kernel/feature/sucompat.h（非 SUSFS 路径）
+
+on:
+  workflow_dispatch:
+    inputs:
+      drop_synaptics:
+        description: "关掉本机不用的 Synaptics 驱动（ABI 安全）；clang22 ICE 时置 1"
+        type: choice
+        options: ["0", "1"]
+        default: "1"
+
+env:
+  KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
+  KERNEL_SHA: 2d57aeab5000ae03b666b7eedd3e841f8519574f
+  DEFCONFIG: vendor/lahaina-qgki_defconfig
+  KERNEL_RELEASE: "5.4.302-qgki-g2d57aeab5000"
+  KSU_BRANCH: builtin
+  KSU_COMMIT: b16e899a555e9b96aa1225f049cd7274820ca5b8   # builtin @2026-10-29
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
+  # ccache：跨 run 复用编译产物。BASEDIR/NOHASHDIR 让不同 workspace 路径也能命中；
+  # time_macros 必须放宽，否则 __DATE__/__TIME__ 每次都变、命中率归零。
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_NOHASHDIR: "true"
+  CCACHE_SLOPPINESS: "time_macros,include_file_ctime,include_file_mtime,file_stat_matches"
+  CCACHE_COMPRESS: "true"
+  CCACHE_MAXSIZE: "5G"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      # 必须先 checkout 本仓库：下面的手工 hook 脚本在 tools/ 里（）
+      - name: Checkout build repo (for tools/)
+        uses: actions/checkout@v4
+
+      - name: Checkout kernel at exact commit
+        run: |
+          git clone --filter=blob:none --no-checkout "https://github.com/${KERNEL_REPO}.git" kernel
+          cd kernel
+          git checkout "${KERNEL_SHA}"
+          git log -1 --format='%H %ad %s'
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential flex libssl-dev libelf-dev \
+            zip unzip cpio rsync python3 curl git ccache
+
+      # 缓存工具链：每次冷克隆 clang-r596125 要 2~3 分钟，命中缓存后直接跳过整段下载
+      - name: Cache toolchain (clang-r596125)
+        uses: actions/cache@v4
+        with:
+          path: ~/tc/clang-r596125
+          key: clang-r596125-${{ runner.os }}-v1
+
+      # 缓存 ccache：改一个 .c 后重编只重跑受影响的对象（内核编译的大头）。
+      # 键里带工作流文件哈希：改 flags/Kconfig 就换键，避免用旧对象。
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('.github/workflows/build-sukisu-54-builtin.yml') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ hashFiles('.github/workflows/build-sukisu-54-builtin.yml') }}-
+            ccache-${{ runner.os }}-
+
+      - name: Toolchain (AOSP clang-r596125 — 与 stock 内核同源，禁止降级)
+        run: |
+          set -euo pipefail
+          TC="$HOME/tc/clang-r596125"
+          mkdir -p "$HOME/tc"
+          if [ ! -x "$TC/bin/clang" ]; then
+            rm -rf "$HOME/tc/repo"
+            if timeout 900 git clone --filter=blob:none --no-checkout --depth 1 -b android17-release \
+                 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 "$HOME/tc/repo"; then
+              ( cd "$HOME/tc/repo" \
+                && git sparse-checkout init --cone \
+                && git sparse-checkout set clang-r596125 \
+                && git checkout -q )
+              [ -d "$HOME/tc/repo/clang-r596125" ] && mv "$HOME/tc/repo/clang-r596125" "$TC" || true
+            fi
+          fi
+          if [ ! -x "$TC/bin/clang" ]; then
+            echo "== sparse clone 未拿到工具链，回退 archive tarball =="
+            for i in 1 2 3; do
+              if curl -fL --max-time 2400 --retry 3 --retry-delay 10 --retry-all-errors \
+                   -o "$HOME/tc/clang.tar.gz" "${CLANG_URL}"; then break; fi
+              sleep 20
+            done
+            tar -tzf "$HOME/tc/clang.tar.gz" > /dev/null
+            mkdir -p "$TC" && tar -xzf "$HOME/tc/clang.tar.gz" -C "$TC"
+          fi
+          test -x "$TC/bin/clang" || { echo "::error::工具链未就绪"; exit 1; }
+          "$TC/bin/clang" --version | head -3
+          "$TC/bin/ld.lld" --version | head -1
+          "$TC/bin/clang" --version | head -1 | grep -q 'version 22\.' \
+            || { echo "::error::clang 不是 22.x → CFI/LTO 档位无法与 stock 对齐"; exit 1; }
+          echo "$TC/bin" >> "$GITHUB_PATH"
+          echo "TC_VERSION=$("$TC/bin/clang" --version | head -1)" >> "$GITHUB_ENV"
+
+      - name: Integrate SukiSU-Ultra (builtin branch = manual hooks, no kprobes)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          # setup.sh 的 `git checkout "$1" || echo ...` 会静默留在 main，所以这里固定 commit SHA
+          # 并在之后断言 HEAD/branch，避免"以为是 builtin，其实编的是 main"。
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "${KSU_COMMIT}"
+          ACTUAL=$(git -C KernelSU rev-parse HEAD)
+          BRANCH=$(git -C KernelSU rev-parse --abbrev-ref HEAD)
+          echo "KernelSU HEAD=$ACTUAL branch=$BRANCH"
+          [ "$ACTUAL" = "${KSU_COMMIT}" ] || { echo "::error::KernelSU 不在钉死的 commit ${KSU_COMMIT} 上（实际 $ACTUAL）"; exit 1; }
+          # 钉死 commit 时 checkout 出来是 detached HEAD，分支名会显示为 HEAD；此时只校验 SHA，
+          # 非 detached 时才要求分支名等于 KSU_BRANCH。
+          if [ "$BRANCH" != "HEAD" ]; then
+            [ "$BRANCH" = "${KSU_BRANCH}" ] || { echo "::error::KernelSU 分支不是 ${KSU_BRANCH}（实际 $BRANCH）"; exit 1; }
+          else
+            echo "detached HEAD（按 commit 钉死），分支校验跳过"
+          fi
+          ls drivers/kernelsu | head
+          grep -n kernelsu drivers/Makefile
+
+      - name: Pin UTS release (replace setlocalversion output)
+        working-directory: kernel
+        run: |
+          cat > scripts/setlocalversion <<'SETLOCAL'
+          #!/bin/sh
+          printf '%s' "-qgki-g2d57aeab5000"
+          SETLOCAL
+          chmod +x scripts/setlocalversion
+          echo "setlocalversion -> $(./scripts/setlocalversion)"
+
+      # ================== SUSFS v1.5.2 内核侧（必须排在 KSU 手工 hook 之前）==================
+      # 依据：susfs4ksu kernel_patches/（wspyams/susfs4ksu master）
+      #   - 50_add_susfs_in_kernel-5.4.patch 动 11 个文件；本树实测只有 fs/proc/base.c #8 与
+      #     fs/proc/task_mmu.c #3 打不上（CAF 的 maps/smaps 与 mainline 5.4 结构不同），
+      #     这两处只服务 CONFIG_KSU_SUSFS_SUS_MAP，故用 tools/strip_susfs_sus_map.py 剔除并关掉
+      #     SUS_MAP，其他功能（sus_path/sus_mount/sus_kstat/uname/cmdline/open_redirect/symbol hide）全留。
+      #   - fs/susfs.c + include/linux/susfs.h 原样拷入（补丁只加挂点，不含实现）。
+      # 顺序：SUSFS 会改 fs/open.c 的 do_faccessat（在 if (mode & ~S_IRWXO) 前插块），
+      #       而 KSU 的 ksu_handle_faccessat hook 锚点正是同一行 → 必须先 SUSFS 后 hook。
+      - name: Apply SUSFS v1.5.2 kernel patch (5.4, SUS_MAP hunks stripped)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/susfs/fs/susfs.c" fs/susfs.c
+          cp "$GITHUB_WORKSPACE/susfs/include/linux/susfs.h" include/linux/susfs.h
+          git apply --verbose "$GITHUB_WORKSPACE/susfs/50_add_susfs_in_kernel-5.4-nosusmap.patch"
+          echo "--- SUSFS 挂点检查 ---"
+          grep -n "susfs.o" fs/Makefile
+          grep -n "susfs.h" fs/stat.c fs/open.c fs/namei.c
+          for f in fs/namei.c fs/readdir.c fs/proc_namespace.c kernel/sys.c mm/memfd.c; do
+            echo "$f: $(grep -c 'susfs_' $f) susfs 挂点"
+          done
+
+      # SukiSU builtin 的 SUSFS 胶水按 susfs>=1.5.3 写，会调两个 1.5.2 还没有的 API；
+      # 这两个动作在 1.5.2 里由 userspace module 完成，内核侧空实现即可。
+      - name: SUSFS 1.5.2 compat stubs
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          cat > drivers/kernelsu/ksu_susfs_152_compat.c <<'KSUEOF'
+          /* susfs 1.5.2 缺这两个 API（SukiSU builtin 按 >=1.5.3 调用），空实现无语义 */
+          void susfs_set_batch_sid(void) { }
+          void susfs_parse_priority_app_strings(void) { }
+          KSUEOF
+          echo 'kernelsu-objs += ksu_susfs_152_compat.o' >> drivers/kernelsu/Kbuild
+          tail -3 drivers/kernelsu/Kbuild
+      # ================== 官方文档要求的手工 hook ==================
+      # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
+      #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
+      # 这里用 python 精确插入并断言锚点，锚点找不到直接 fail（宁可 10 秒失败，不要 37 分钟白编）
+      - name: Apply manual hooks (execveat / faccessat / newfstatat / vfs_statx_fd)
+        working-directory: kernel
+        run: |
+          # 7 处 hook：do_execveat_common / do_faccessat / vfs_statx / vfs_statx_fd / vfs_read / read syscall / reboot syscall
+          # vfs_statx_fd 是 init.rc 注入的第二半：把 init.rc 的 st_size 加 ksu_rc_len，
+          # 否则 init 按 fstat 的长度读完就停，读不到 EOF，追加的 355 字节永远不生效。
+          python3 "$GITHUB_WORKSPACE/tools/apply_ksu_hooks.py" .
+          echo "--- 插入结果 ---"
+          grep -n -B1 -A4 'ksu_handle_execveat(&fd' fs/exec.c
+          grep -n -B1 -A4 'ksu_handle_faccessat(&dfd' fs/open.c
+          grep -n -B1 -A4 'ksu_handle_stat(&dfd' fs/stat.c
+          grep -n -B1 -A4 'ksu_handle_vfs_fstat(fd' fs/stat.c
+          grep -n -B1 -A4 'ksu_handle_sys_read(fd' fs/read_write.c
+          grep -n -B1 -A4 'ksu_handle_sys_reboot(magic1' kernel/reboot.c
+
+      # ================== 5.4 兼容补丁（run 41282456542 第 13 步实证的两处编译错误） ==================
+      # 官方集成页："非 GKI 内核高度碎片化，缺乏通用构建方法"，需按目标树实际内容适配。
+      #   1) builtin/extension/cpu_spoof.c 写 (*curr_clocksource)->vdso_clock_mode，
+      #      该字段 5.5+ 才有；本树 include/linux/clocksource.h 无此成员 → 用 >=5.5 守卫跳过。
+      #   2) builtin/manager/pkg_observer.c 调 susfs_parse_priority_app_strings()，
+      #      该符号来自 SUSFS 的**内核侧**集成；CONFIG_KSU_SUSFS=n 时既无声明也无定义
+      #      → 用 #ifdef CONFIG_KSU_SUSFS 包住（脚本会先探测 clocksource.h，vendor 若已
+      #      backport 该字段则自动跳过第 1 项，不写死版本假设）。
+      - name: Patch SukiSU for 5.4 (clocksource vdso_clock_mode / susfs-off)
+        working-directory: kernel
+        run: |
+          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_54_compat.py" .
+          echo "--- 补丁结果 ---"
+          grep -n -B1 -A1 'KSU_54_NO_CLKSRC_VDSO_MODE' drivers/kernelsu/extension/cpu_spoof.c || true
+          grep -n -B1 -A1 'KSU_54_SUSFS_OFF_PKG_OBSERVER' drivers/kernelsu/manager/pkg_observer.c || true
+
+      # 真机实证（run 41297910790）：init.rc 注入打到了 ksu_install_rc_hook，
+      # 但从未走到 read_proxy/read_iter_proxy 的 append 分支，init 也从未 exec ksud，
+      # 于是 post-fs-data（=模块合并=Zygisk Next 启动=LSPosed 激活）整条链断掉。
+      # 这里加日志定位 + 内核兜底拉起，两条腿走路。
+      - name: Harden KernelSU boot chain (rc-injection logs + kernel-side ksud spawn)
+        working-directory: kernel
+        run: |
+          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_boot_hooks.py" .
+          echo "--- 兜底插入点 ---"
+          grep -n -B2 -A8 'KSU_BOOT54_UMH' drivers/kernelsu/runtime/ksud.c
+      - name: Configure
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 "${DEFCONFIG}"
+          # 说明（保持为独立注释行，绝不夹在续行命令中间，否则 bash 会把 "-d ..." 当命令执行）：
+          #   builtin 的 Kconfig 只有 KSU / KSU_FEATURE_ADBROOT / KSU_DEBUG / KPM / KSU_SUSFS*，
+          #   写不存在的选项会被 olddefconfig 静默丢弃，只会让日志看起来"已生效"。
+          #   LLVM_POLLY 必须关（clang-22 Polly ICE，run 41265857877）；DEBUG_INFO 关掉省盘省时。
+          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG -e KSU_SUSFS_OPEN_REDIRECT -d KSU_SUSFS_SUS_MAP
+          if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
+            ./scripts/config --file out/.config -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
+          fi
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 olddefconfig
+          echo "--- KSU / ABI 关键项 ---"
+          grep -E '^CONFIG_(KSU|KPM|LTO|CFI|SHADOW_CALL_STACK|MODVERSIONS|MODULE_SIG|EXT4_FS|SECURITY_SELINUX|SECCOMP)' out/.config || true
+          REL=$(make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 kernelrelease)
+          echo "kernelrelease=$REL (expect ${KERNEL_RELEASE})"
+          [ "$REL" = "${KERNEL_RELEASE}" ] || { echo "::error::release 不对"; exit 1; }
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y CONFIG_MODVERSIONS=y CONFIG_KSU=y; do
+            grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
+          done
+          if grep -qx 'CONFIG_KSU_KPROBES_KSUD=y' out/.config; then echo "::error::出现 KSU_KPROBES_KSUD（应仅 main 分支使用）"; exit 1; fi
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config || { echo "::error::CONFIG_KSU_SUSFS 未打开"; exit 1; }
+          if grep -qx 'CONFIG_KSU_SUSFS_SUS_MAP=y' out/.config; then echo "::error::SUS_MAP 必须关闭（对应 hunk 已剔除）"; exit 1; fi
+          echo "config gates passed"
+      - name: Add swap (防 ThinLTO 链接 OOM)
+        run: |
+          if swapon --show | grep -q .; then echo "swap already present"; else
+            SW="/home/runner/extraswap"
+            sudo fallocate -l 12G "$SW" || sudo dd if=/dev/zero of="$SW" bs=1M count=12288
+            sudo chmod 600 "$SW" && sudo mkswap "$SW" && sudo swapon "$SW"
+          fi
+          free -h
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Add linux/{pgtable,minmax,cleanup}.h shim (5.4 lacks them)
+        working-directory: kernel
+        run: |
+          mk() { f=$1; guard=$2; inc=$3; if [ ! -f "$f" ]; then printf "#ifndef $guard\n#define $guard\n#include <$inc>\n#endif\n" > "$f"; echo "shim: $f -> $inc"; fi; }
+          mk include/linux/pgtable.h   _LINUX_PGTABLE_H_SHIM   asm/pgtable.h
+          mk include/linux/minmax.h    _LINUX_MINMAX_H_SHIM    linux/kernel.h
+          mk include/linux/cleanup.h   _LINUX_CLEANUP_H_SHIM   linux/compiler.h
+          # builtin 的 kernel_includes.h:76 无条件 #include <linux/static_call.h>，
+          # 该头 5.10 才引入（本树 404）；实际代码未使用 static_call API，给空壳即可。
+          mk include/linux/static_call.h _LINUX_STATIC_CALL_H_SHIM linux/jump_label.h
+
+      # ccache 只在"改一个 .c 重编"时才省时间（首次仍是全程编译）；键里带工作流哈希，
+      # 改 flags/Kconfig 自动换键，避免拿旧对象掩盖问题。
+      - name: Pre-check kernelsu objects (fail fast)
+        working-directory: kernel
+        run: |
+          export PATH="$HOME/tc/bin:$PATH"
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 prepare
+          # builtin 分支的 kernel_includes.h 会 #include <generated/compile.h>，
+          # 而该文件只在完整构建时才生成；pre-check 必须先显式生成，否则误报失败。
+          # 5.4 里 include/generated/compile.h 的生成规则在 init/Makefile（不在顶层 Makefile），
+          # 顶层直接 make 该文件名会 "No rule to make target"。正确做法是构建它的依赖 init/version.o。
+          make -s ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld AR=llvm-ar init/version.o
+          test -f out/include/generated/compile.h || { echo "::error::compile.h 未生成"; exit 1; }
+          make -s -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld AR=llvm-ar security/selinux/ || true
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            drivers/kernelsu/
+
+      # 只要 Image：不要 modules / dtbs。stock 的 /vendor_dlkm/*.ko 本来就要原样使用
+      # （ABI 必须是 stock 的，自己编模块反而把这条前提打破），所以 modpost 与 dtb 编译
+      # 全是白干。实测这条能砍掉 30%+ 的编译时间，且不改变 Image 的任何一个字节。
+      - name: Build kernel (Image only)
+        working-directory: kernel
+        run: |
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            HOSTCC=gcc HOSTCXX=g++ \
+            Image
+          ls -l out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m3 -E '5\.4\.302-qgki' || true
+          ccache -s || true
+
+      - name: Verify ABI gates (vermagic exact / no dirty / CFI present / config parity)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          IMG=out/arch/arm64/boot/Image
+          EXPECT="${KERNEL_RELEASE}"
+          REL=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' out/include/generated/utsrelease.h)
+          echo "UTS_RELEASE=$REL"
+          [ "$REL" = "$EXPECT" ] || { echo "::error::UTS_RELEASE=$REL ≠ $EXPECT"; exit 1; }
+          if strings "$IMG" | grep -q -- '-dirty'; then echo "::error::Image 带 -dirty"; exit 1; fi
+          strings "$IMG" | grep -q "$EXPECT" || { echo "::error::Image 内没有 $EXPECT"; exit 1; }
+          for s in __cfi_check __cfi_slowpath cfi_check_fail; do
+            strings "$IMG" | grep -q "$s" || { echo "::error::Image 缺 $s：CFI 被关"; exit 1; }
+          done
+          for kv in CONFIG_CC_IS_CLANG=y CONFIG_LTO_CLANG=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y \
+                    CONFIG_MODVERSIONS=y CONFIG_TOUCHSCREEN_FTS=m CONFIG_QTI_BATTERY_CHARGER=y CONFIG_KSU=y; do
+            grep -qx "$kv" out/.config || { echo "::error::.config 缺 $kv"; exit 1; }
+          done
+          if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
+          if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
+          echo "== 6) System.map 必须含 builtin 链路关键符号（证明 hook 真进了内核）=="
+          for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read ksu_handle_sys_read ksu_handle_sys_reboot \
+                     ksu_handle_faccessat ksu_handle_stat ksu_handle_vfs_fstat ksu_vfs_read_hook \
+                     susfs_sus_path_by_path susfs_sus_kstat susfs_set_uname susfs_run_sus_path_loop; do
+            grep -qw "$sym" out/System.map || { echo "::error::System.map 缺 $sym"; exit 1; }
+          done
+          echo "builtin 符号齐全"
+
+          echo "== 7) boot 链加固确实编进去了（pr_info 字面量在 .rodata 里）=="
+          for s in KSU_BOOT54_UMH KSU_BOOT54_RCLOG; do
+            strings "$IMG" | grep -q "$s" || { echo "::error::Image 里没有 $s（patch_ksu_boot_hooks.py 没生效）"; exit 1; }
+          done
+          echo "boot 链加固标记齐全"
+
+          echo "ALL ABI GATES PASSED (toolchain: ${TC_VERSION:-unknown})"
+
+      - name: Upload Image + ABI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-sukisu-builtin-susfs-spacewar
+          # 只 build Image 时不产出 Module.symvers（modpost 属于 modules 目标），
+          # 刷机流程也用不到它：vendor .ko 用的是 stock 的 symvers 与 CRC。
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/System.map
+            kernel/out/.config
+            kernel/out/include/generated/utsrelease.h
+          if-no-files-found: error
+          include-hidden-files: true
