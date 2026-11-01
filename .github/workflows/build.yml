@@ -80,12 +80,6 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           sudo apt-get clean
           df -h /
-      - name: Drop synaptics_dsx from build (clang 22 SIGABRT on this driver)
-        working-directory: kernel
-        run: |
-          sed -i 's|^obj-$(CONFIG_TOUCHSCREEN_SYNAPTICS_DSX).*|# &|' drivers/input/touchscreen/Makefile
-          grep -n synaptics drivers/input/touchscreen/Makefile || true
-
       - name: Add linux/pgtable.h shim (5.4 kernel lacks this header)
         working-directory: kernel
         run: |
@@ -146,6 +140,7 @@ jobs:
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+
 
 
 
