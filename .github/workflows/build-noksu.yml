@@ -192,6 +192,7 @@ jobs:
             kernel/out/Module.symvers
             kernel/out/include/generated/utsrelease.h
           if-no-files-found: error
+          include-hidden-files: true
 
 
 
