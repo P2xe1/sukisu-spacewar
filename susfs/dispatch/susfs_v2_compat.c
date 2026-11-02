@@ -417,8 +417,8 @@ void susfs_set_cmdline_or_bootconfig(void __user **user_info)
 
 void susfs_set_priority_uid_filter(void __user **user_info)
 {
-	/* payload: { char app_strings[65535]; int err; } */
-	ks_write_err(ks_arg(user_info), 65535, KS_NOT_SUP);
+	/* payload: { char app_strings[65535]; (1B pad) int err; } -> err offset = 65536 */
+	ks_write_err(ks_arg(user_info), 65536, KS_NOT_SUP);
 }
 
 /* ---------------- 进程标记类 ----------------
