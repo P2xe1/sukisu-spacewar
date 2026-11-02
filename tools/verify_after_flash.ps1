@@ -77,5 +77,5 @@ $kt = [regex]::Matches($kx, '<node[^>]*text="([^"]*)"') | ForEach-Object { $_.Gr
 Say ("SukiSU 界面文本: " + (($kt | Select-Object -First 16) -join " | "))
 
 Say "===== 4) 内核 boot 链日志（需要 root）====="
-Say (Sh "su -c 'dmesg | grep -iE \"KSU_BOOT54|read_proxy|read_iter_proxy|post-fs-data|on_post_fs_data\" | tail -30'")
+Say (Sh "su -c `"dmesg | grep -iE 'KSU_BOOT54|read_proxy|read_iter_proxy|post-fs-data|on_post_fs_data' | tail -30`"")
 Say "完成"

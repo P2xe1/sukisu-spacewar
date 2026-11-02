@@ -34,7 +34,7 @@ if ($SpoofTest) {
     $after = (& $adb shell 'uname -r' 2>&1) -join ''
     Say "改之后 uname -r: $($after.Trim())  （非 root 进程也生效 = spoof_uname 命中）"
     if ($after.Trim() -like "*SUSFS-TEST*") { Say "✅ set-uname 端到端通过" } else { Say "❌ set-uname 没生效（看上面 dmesg）" }
-    Say "恢复：$(Su '/data/adb/ksud susfs set-uname "" ""')"
+    Say "恢复：$(Su "/data/adb/ksud susfs set-uname $($before.Trim()) stock")"
 
     Say "===== 4) 写命令端到端验证：add-sus-path ====="
     $testFile = "/data/local/tmp/susfs_hide_test"
