@@ -386,10 +386,30 @@ int susfs_set_priority_uid_filter(void __user *arg)
 	return ks_not_supported(arg, 65535);
 }
 
-/* ---------------- 进程标记类：v1.5.5 用 inode state 做隐藏，这里空实现 ---------------- */
-void susfs_set_current_proc_no_su(void) { }
-void susfs_set_current_proc_umounted(void) { }
-void susfs_set_current_proc_umounted_for_zygote_next(void) { }
+/* ---------------- 进程标记类 ----------------
+ * 这组不是可选的：SUS_PATH 的隐藏判定在 fs/readdir.c 里长这样
+ *     if (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) &&
+ *         susfs_sus_ino_for_filldir64(ino)) return 0;   // 从 getdents 里抹掉
+ * 而 builtin 的 hook/lsm_hook.c 在 zygote setresuid 命中"普通用户 app"时调
+ * susfs_set_current_proc_no_su() + susfs_set_current_proc_umounted() 来置这个位。
+ * 如果不实现（置位），SUS_PATH 对 app 进程永远不生效 —— 所以这里按 v2.x 语义真正置位。
+ * task_struct.susfs_task_state 是 SUSFS 补丁通过 ANDROID_KABI_USE(7, u64 ...) 加进来的。
+ */
+void susfs_set_current_proc_no_su(void)
+{
+	current->susfs_task_state |= TASK_STRUCT_NON_ROOT_USER_APP_PROC;
+}
+
+void susfs_set_current_proc_umounted(void)
+{
+	current->susfs_task_state |= TASK_STRUCT_NON_ROOT_USER_APP_PROC;
+}
+
+void susfs_set_current_proc_umounted_for_zygote_next(void)
+{
+	current->susfs_task_state |= TASK_STRUCT_NON_ROOT_USER_APP_PROC;
+}
+
 void susfs_parse_priority_app_strings(void) { }
 void susfs_start_sdcard_monitor_fn(void) { }
 
