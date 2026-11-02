@@ -281,7 +281,7 @@ jobs:
       - name: Harden KernelSU boot chain (rc-injection logs + kernel-side ksud spawn)
         working-directory: kernel
         run: |
-          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_boot_hooks.py" .
+          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_boot_hooks.py" . --no-umh
           echo "--- 兜底插入点 ---"
           grep -n -B2 -A8 'KSU_BOOT54_UMH' drivers/kernelsu/runtime/ksud.c
       - name: Configure

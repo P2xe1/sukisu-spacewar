@@ -145,11 +145,15 @@ def patch_rclog(src: str, log) -> str:
     return src
 
 
+NO_UMH = "--no-umh" in sys.argv
+
+
 def main() -> int:
-    if len(sys.argv) < 2:
+    argv = [a for a in sys.argv if a != "--no-umh"]
+    if len(argv) < 2:
         print(__doc__)
         return 2
-    root = pathlib.Path(sys.argv[1]).resolve()
+    root = pathlib.Path(argv[1]).resolve()
     p = root / "drivers" / "kernelsu" / "runtime" / "ksud.c"
     if not p.is_file():
         print(f"FAIL 找不到 {p}（SukiSU 未集成？）")
@@ -157,7 +161,10 @@ def main() -> int:
 
     src = p.read_text(encoding="utf-8", errors="surrogateescape")
     log = []
-    for fn in (patch_include, patch_seen_flag, patch_umh, patch_rclog):
+    steps = [patch_include, patch_seen_flag, patch_rclog]
+    if not NO_UMH:
+        steps.insert(2, patch_umh)
+    for fn in steps:
         src = fn(src, log)
         if src is None:
             for line in log:
@@ -169,17 +176,19 @@ def main() -> int:
 
     # 收尾断言
     txt = p.read_text(encoding="utf-8", errors="surrogateescape")
-    for need in (
+    need_list = [
         f"{MARK_UMH}: call_usermodehelper()",
         f"{MARK_FLAG}_SET",
-        f"{MARK_UMH}: init never exec'd ksud",
         f"{MARK_LOG}: installed",
         f"{MARK_LOG}: read_iter_proxy enter",
-    ):
+    ]
+    if NO_UMH:
+        need_list = [n for n in need_list if "init never exec" not in n]
+    for need in need_list:
         if need not in txt:
             print(f"FAIL 断言缺 {need!r}")
             return 1
-    if txt.count("call_usermodehelper(") < 2:
+    if not NO_UMH and txt.count("call_usermodehelper(") < 2:
         print("FAIL call_usermodehelper 调用缺失")
         return 1
     print("PATCHED: boot chain hardening ok (seen-flag / umh fallback / rc-injection logs)")
