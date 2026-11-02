@@ -414,8 +414,8 @@ jobs:
           done
           echo "builtin 符号齐全"
 
-          echo "== 7) boot 链加固确实编进去了（pr_info 字面量在 .rodata 里）=="
-          for s in KSU_BOOT54_UMH KSU_BOOT54_RCLOG; do
+          echo "== 7) boot 链日志打点确实编进去了（UMH 兜底本版用 --no-umh 关闭，不查）=="
+          for s in KSU_BOOT54_RCLOG; do
             strings "$IMG" | grep -q "$s" || { echo "::error::Image 里没有 $s（patch_ksu_boot_hooks.py 没生效）"; exit 1; }
           done
           echo "boot 链加固标记齐全"
