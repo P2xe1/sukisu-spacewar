@@ -95,21 +95,21 @@ static inline bool susfs_ends_with(const char *str, const char *suffix)
 
 /* 入参就是 ksud 的 payload（末尾带 err），内部逐字段映射到 v1.5.5 的 susfs155_*；
  * 没实现的命令把 err 写成 126，ksud 视为"内核不支持，跳过"。 */
-int susfs_add_sus_path(void __user *user_info);
-int susfs_add_sus_path_loop(void __user *user_info);
-int susfs_add_sus_kstat(void __user *user_info);
-int susfs_update_sus_kstat(void __user *user_info);
-int susfs_set_uname(void __user *user_info);
-int susfs_enable_log(void __user *user_info);
-int susfs_add_open_redirect(void __user *user_info);
-int susfs_add_sus_map(void __user *user_info);
-int susfs_set_hide_sus_mnts_for_non_su_procs(void __user *user_info);
-int susfs_set_avc_log_spoofing(void __user *user_info);
-int susfs_set_cmdline_or_bootconfig(void __user *user_info);
-int susfs_set_priority_uid_filter(void __user *user_info);
-int susfs_show_version(void __user *user_info);
-int susfs_show_variant(void __user *user_info);
-int susfs_get_enabled_features(void __user *user_info);
+void susfs_add_sus_path(void __user **user_info);
+void susfs_add_sus_path_loop(void __user **user_info);
+void susfs_add_sus_kstat(void __user **user_info);
+void susfs_update_sus_kstat(void __user **user_info);
+void susfs_set_uname(void __user **user_info);
+void susfs_enable_log(void __user **user_info);
+void susfs_add_open_redirect(void __user **user_info);
+void susfs_add_sus_map(void __user **user_info);
+void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info);
+void susfs_set_avc_log_spoofing(void __user **user_info);
+void susfs_set_cmdline_or_bootconfig(void __user **user_info);
+void susfs_set_priority_uid_filter(void __user **user_info);
+void susfs_show_version(void __user **user_info);
+void susfs_show_variant(void __user **user_info);
+void susfs_get_enabled_features(void __user **user_info);
 void susfs_set_current_proc_no_su(void);
 void susfs_set_current_proc_umounted(void);
 void susfs_set_current_proc_umounted_for_zygote_next(void);
@@ -205,7 +205,7 @@ def main() -> int:
         ("memcpy(&info, user_info", src, "susfs.c 仍走 copy_from_user"),
         ("susfs155_add_sus_path", src, "susfs.c 未 rename"),
         (MARK, hdr, "susfs.h 未追加 v2 声明"),
-        ("int susfs_add_sus_path(void __user *user_info);", hdr, "susfs.h 缺 v2 入口声明"),
+        ("void susfs_add_sus_path(void __user **user_info);", hdr, "susfs.h 缺 v2 入口声明"),
         ("supercall/susfs_v2_compat.o", mk, "Makefile 未挂 compat"),
         ("susfs155_add_sus_path(&k)", dst, "compat 内容异常"),
     ):

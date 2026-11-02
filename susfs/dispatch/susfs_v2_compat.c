@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * SuSFS v2.x 风格入口层 —— 让 SukiSU builtin 的 supercall/dispatch.c 能在
- * susfs v1.5.5（上游唯一还支持 5.4 的版本）之上工作。
+ * SuSFS v2.x 风格入口层 —— 让 SukiSU builtin 的 supercall/dispatch.c 跑在
+ * susfs v1.5.5（上游唯一还支持 5.4 的版本）之上。
  *
- * 为什么需要这层（实证链）：
- *   1) SukiSU builtin 的 kernel/supercall/dispatch.c 里已经有完整分派：
- *        if (magic2 == SUSFS_MAGIC && current_uid().val == 0) {
- *            case CMD_SUSFS_ADD_SUS_PATH: susfs_add_sus_path(arg); ...
- *        }
- *      也就是说"reboot 通道"是 builtin 自己实现的，不需要我们再写。
- *   2) 但它调用的入口签名是 v2.x 风格：int susfs_add_sus_path(void __user *);
- *      ——入参就是 ksud 的 payload（userspace/ksud/src/susfs/abi/types.rs，
- *        末尾带 err，sus_kstat 的 atime/mtime/ctime sec/nsec 交错排列）。
- *   3) 上游 susfs4ksu 的 5.4 分支停在 v1.5.5，它的入口是
- *        int susfs_add_sus_path(struct st_susfs_sus_path *user_info);
- *      ——结构体布局不同（无 err、字段顺序不同），还缺 15 个 v2.x 才有的符号。
- *   4) 而 v2.3.0 只提供 6.6/6.12 的补丁，没有 5.4。
+ * 关键事实（逐条核对上游源码，不是猜）：
+ *   1) builtin 的 kernel/supercall/dispatch.c:419 已经有完整分派：
+ *        int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg) {
+ *            if (magic2 == SUSFS_MAGIC && current_uid().val == 0)
+ *                switch (cmd) { case CMD_SUSFS_ADD_SUS_PATH: susfs_add_sus_path(arg); ...
+ *      注意它传的是 **arg 本身**（双重指针）。
+ *   2) 上游 susfs4ksu gki-android16-6.12（SUSFS v2.3.0）签名表正是
+ *        void susfs_add_sus_path(void __user **user_info);   ← void 返回 + 双重指针
+ *      共 15 个命令入口 + 2 个无参 helper。
+ *   3) 而 5.4 能用的 susfs v1.5.5 是
+ *        int susfs_add_sus_path(struct st_susfs_sus_path *user_info)
+ *      —— 内核结构体、无 err、字段顺序不同，且没有那批符号。
+ *      （v2.3.0 只提供 6.6/6.12 补丁，没有 5.4）
  *
- * 所以本文件把 v2.x 的入口层补出来，内部映射到 v1.5.5 的实现（rename 成
- * susfs155_*，见 tools/patch_susfs_for_builtin.py），逐字段搬运，不整块 memcpy。
+ * 所以本文件把 v2.x 的入口层补出来，内部逐字段映射到 v1.5.5 的实现
+ * （rename 成 susfs155_*，见 tools/patch_susfs_for_builtin.py）。
  *
- * 没实现的命令一律"什么都不做"：ksud 会把 payload 里预置的
- * 126(ERR_CMD_NOT_SUPPORTED) 当成"内核不支持，跳过"，不报错（syscall.rs）。
+ * 没实现的命令一律写 err=126(ERR_CMD_NOT_SUPPORTED)，ksud 视为"内核不支持，跳过"。
  */
 #ifdef CONFIG_KSU_SUSFS
 
@@ -107,9 +106,20 @@ struct ksud_variant {
 	s32	err;
 };
 
-static int ks_write_err(void __user *arg, size_t off, int err)
+/* dispatch.c 传进来的是 &user_arg（双重指针），这里解一次引用拿到 payload */
+static void __user *ks_arg(void __user **user_info)
 {
-	return copy_to_user((char __user *)arg + off, &err, sizeof(err)) ? -EFAULT : 0;
+	if (!user_info)
+		return NULL;
+	return (void __user *)*user_info;
+}
+
+static void ks_write_err(void __user *arg, size_t off, int err)
+{
+	if (!arg)
+		return;
+	if (copy_to_user((char __user *)arg + off, &err, sizeof(err)))
+		pr_err("susfs: write err failed\n");
 }
 
 static unsigned long ks_ino_of(const char *pathname)
@@ -128,14 +138,15 @@ static unsigned long ks_ino_of(const char *pathname)
 }
 
 /* ---------------- sus_path ---------------- */
-static int ks_do_add_sus_path(void __user *arg)
+static void ks_do_add_sus_path(void __user **user_info)
 {
+	void __user *arg = ks_arg(user_info);
 	struct ksud_sus_path u;
 	struct st_susfs_sus_path k;
 	int err;
 
-	if (copy_from_user(&u, arg, sizeof(u)))
-		return -EFAULT;
+	if (!arg || copy_from_user(&u, arg, sizeof(u)))
+		return;
 	u.target_pathname[KS_PATH_LEN - 1] = '\0';
 
 	memset(&k, 0, sizeof(k));
@@ -148,32 +159,32 @@ static int ks_do_add_sus_path(void __user *arg)
 	err = susfs155_add_sus_path(&k);
 out:
 	ks_write_err(arg, offsetof(struct ksud_sus_path, err), err);
-	return err;
 }
 
-int susfs_add_sus_path(void __user *arg)
+void susfs_add_sus_path(void __user **user_info)
 {
-	return ks_do_add_sus_path(arg);
+	ks_do_add_sus_path(user_info);
 }
 
 /* v2.x 的 add_sus_path_loop 用同一份 payload；这里退化成一次性添加（不做周期刷新） */
-int susfs_add_sus_path_loop(void __user *arg)
+void susfs_add_sus_path_loop(void __user **user_info)
 {
-	return ks_do_add_sus_path(arg);
+	ks_do_add_sus_path(user_info);
 }
 
 /* ---------------- sus_kstat ---------------- */
 #define KS_KSTAT_ADD	0
 #define KS_KSTAT_UPDATE	1
 
-static int ks_do_sus_kstat(void __user *arg, int mode)
+static void ks_do_sus_kstat(void __user **user_info, int mode)
 {
+	void __user *arg = ks_arg(user_info);
 	struct ksud_kstat u;
 	struct st_susfs_sus_kstat k;
 	int err;
 
-	if (copy_from_user(&u, arg, sizeof(u)))
-		return -EFAULT;
+	if (!arg || copy_from_user(&u, arg, sizeof(u)))
+		return;
 	u.target_pathname[KS_PATH_LEN - 1] = '\0';
 
 	memset(&k, 0, sizeof(k));
@@ -200,28 +211,28 @@ static int ks_do_sus_kstat(void __user *arg, int mode)
 		err = susfs155_add_sus_kstat(&k);
 
 	ks_write_err(arg, offsetof(struct ksud_kstat, err), err);
-	return err;
 }
 
-int susfs_add_sus_kstat(void __user *arg)
+void susfs_add_sus_kstat(void __user **user_info)
 {
-	return ks_do_sus_kstat(arg, KS_KSTAT_ADD);
+	ks_do_sus_kstat(user_info, KS_KSTAT_ADD);
 }
 
-int susfs_update_sus_kstat(void __user *arg)
+void susfs_update_sus_kstat(void __user **user_info)
 {
-	return ks_do_sus_kstat(arg, KS_KSTAT_UPDATE);
+	ks_do_sus_kstat(user_info, KS_KSTAT_UPDATE);
 }
 
 /* ---------------- uname ---------------- */
-int susfs_set_uname(void __user *arg)
+void susfs_set_uname(void __user **user_info)
 {
+	void __user *arg = ks_arg(user_info);
 	struct ksud_uname u;
 	struct st_susfs_uname k;
 	int err;
 
-	if (copy_from_user(&u, arg, sizeof(u)))
-		return -EFAULT;
+	if (!arg || copy_from_user(&u, arg, sizeof(u)))
+		return;
 	u.release[KS_UTS_LEN] = '\0';
 	u.version[KS_UTS_LEN] = '\0';
 
@@ -231,30 +242,30 @@ int susfs_set_uname(void __user *arg)
 
 	err = susfs155_set_uname(&k);
 	ks_write_err(arg, offsetof(struct ksud_uname, err), err);
-	return err;
 }
 
 /* ---------------- log ---------------- */
-int susfs_enable_log(void __user *arg)
+void susfs_enable_log(void __user **user_info)
 {
+	void __user *arg = ks_arg(user_info);
 	struct ksud_log u;
 
-	if (copy_from_user(&u, arg, sizeof(u)))
-		return -EFAULT;
+	if (!arg || copy_from_user(&u, arg, sizeof(u)))
+		return;
 	susfs155_set_log(u.enabled ? true : false);
 	ks_write_err(arg, offsetof(struct ksud_log, err), 0);
-	return 0;
 }
 
 /* ---------------- open_redirect ---------------- */
-int susfs_add_open_redirect(void __user *arg)
+void susfs_add_open_redirect(void __user **user_info)
 {
+	void __user *arg = ks_arg(user_info);
 	struct ksud_open_redirect u;
 	struct st_susfs_open_redirect k;
 	int err;
 
-	if (copy_from_user(&u, arg, sizeof(u)))
-		return -EFAULT;
+	if (!arg || copy_from_user(&u, arg, sizeof(u)))
+		return;
 	u.target_pathname[KS_PATH_LEN - 1] = '\0';
 	u.redirected_pathname[KS_PATH_LEN - 1] = '\0';
 
@@ -269,24 +280,30 @@ int susfs_add_open_redirect(void __user *arg)
 	err = susfs155_add_open_redirect(&k);
 out:
 	ks_write_err(arg, offsetof(struct ksud_open_redirect, err), err);
-	return err;
 }
 
 /* ---------------- show_* ---------------- */
-int susfs_show_version(void __user *arg)
+void susfs_show_version(void __user **user_info)
 {
+	void __user *arg = ks_arg(user_info);
 	struct ksud_version u;
 
+	if (!arg)
+		return;
 	memset(&u, 0, sizeof(u));
 	strscpy(u.susfs_version, SUSFS_VERSION, sizeof(u.susfs_version));
 	u.err = 0;
-	return copy_to_user(arg, &u, sizeof(u)) ? -EFAULT : 0;
+	if (copy_to_user(arg, &u, sizeof(u)))
+		pr_err("susfs: show_version copy_to_user failed\n");
 }
 
-int susfs_show_variant(void __user *arg)
+void susfs_show_variant(void __user **user_info)
 {
+	void __user *arg = ks_arg(user_info);
 	struct ksud_variant u;
 
+	if (!arg)
+		return;
 	memset(&u, 0, sizeof(u));
 #ifdef SUSFS_VARIANT
 	strscpy(u.susfs_variant, SUSFS_VARIANT, sizeof(u.susfs_variant));
@@ -294,10 +311,11 @@ int susfs_show_variant(void __user *arg)
 	strscpy(u.susfs_variant, "NON-GKI", sizeof(u.susfs_variant));
 #endif
 	u.err = 0;
-	return copy_to_user(arg, &u, sizeof(u)) ? -EFAULT : 0;
+	if (copy_to_user(arg, &u, sizeof(u)))
+		pr_err("susfs: show_variant copy_to_user failed\n");
 }
 
-int susfs_get_enabled_features(void __user *arg)
+void susfs_get_enabled_features(void __user **user_info)
 {
 	static const char *const feats[] = {
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
@@ -323,12 +341,15 @@ int susfs_get_enabled_features(void __user *arg)
 #endif
 		NULL,
 	};
+	void __user *arg = ks_arg(user_info);
 	struct ksud_features *u;
 	int i, off = 0;
 
+	if (!arg)
+		return;
 	u = kzalloc(sizeof(*u), GFP_KERNEL);
 	if (!u)
-		return -ENOMEM;
+		return;
 	for (i = 0; feats[i]; i++) {
 		int n = snprintf(u->enabled_features + off,
 				 sizeof(u->enabled_features) - off,
@@ -340,60 +361,49 @@ int susfs_get_enabled_features(void __user *arg)
 			break;
 	}
 	u->err = 0;
-	if (copy_to_user(arg, u, sizeof(*u))) {
-		kfree(u);
-		return -EFAULT;
-	}
+	if (copy_to_user(arg, u, sizeof(*u)))
+		pr_err("susfs: get_enabled_features copy_to_user failed\n");
 	kfree(u);
-	return 0;
 }
 
-/* ---------------- v2.x 有、v1.5.5 没有：先接住，行为降级 ----------------
- * 这些命令的 payload 我们只认 err 位置；功能上不做处理，
- * 直接把 err 写成 126，ksud 会显示"内核不支持"但不会报错。
+/* ---------------- v2.x 有、v1.5.5 没有：接住但降级 ----------------
+ * 写 err=126，ksud 视为"内核不支持，跳过"，不会误以为生效。
  */
-static int ks_not_supported(void __user *arg, size_t err_off)
-{
-	return ks_write_err(arg, err_off, KS_NOT_SUP);
-}
-
-int susfs_add_sus_map(void __user *arg)
+void susfs_add_sus_map(void __user **user_info)
 {
 	/* payload: { char path[256]; int err; } */
-	return ks_not_supported(arg, offsetof(struct ksud_sus_path, err));
+	ks_write_err(ks_arg(user_info), offsetof(struct ksud_sus_path, err), KS_NOT_SUP);
 }
 
-int susfs_set_hide_sus_mnts_for_non_su_procs(void __user *arg)
+void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info)
 {
 	/* payload: { u32 enabled; int err; } */
-	return ks_not_supported(arg, offsetof(struct ksud_log, err));
+	ks_write_err(ks_arg(user_info), offsetof(struct ksud_log, err), KS_NOT_SUP);
 }
 
-int susfs_set_avc_log_spoofing(void __user *arg)
+void susfs_set_avc_log_spoofing(void __user **user_info)
 {
-	return ks_not_supported(arg, offsetof(struct ksud_log, err));
+	ks_write_err(ks_arg(user_info), offsetof(struct ksud_log, err), KS_NOT_SUP);
 }
 
-int susfs_set_cmdline_or_bootconfig(void __user *arg)
+void susfs_set_cmdline_or_bootconfig(void __user **user_info)
 {
 	/* payload: { char fake[8192]; int err; }；本树没打 bootconfig hook */
-	return ks_not_supported(arg, KS_FEAT_BUF);
+	ks_write_err(ks_arg(user_info), KS_FEAT_BUF, KS_NOT_SUP);
 }
 
-int susfs_set_priority_uid_filter(void __user *arg)
+void susfs_set_priority_uid_filter(void __user **user_info)
 {
 	/* payload: { char app_strings[65535]; int err; } */
-	return ks_not_supported(arg, 65535);
+	ks_write_err(ks_arg(user_info), 65535, KS_NOT_SUP);
 }
 
 /* ---------------- 进程标记类 ----------------
- * 这组不是可选的：SUS_PATH 的隐藏判定在 fs/readdir.c 里长这样
+ * SUS_PATH 的隐藏判定在 fs/readdir.c 里是
  *     if (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) &&
  *         susfs_sus_ino_for_filldir64(ino)) return 0;   // 从 getdents 里抹掉
- * 而 builtin 的 hook/lsm_hook.c 在 zygote setresuid 命中"普通用户 app"时调
- * susfs_set_current_proc_no_su() + susfs_set_current_proc_umounted() 来置这个位。
- * 如果不实现（置位），SUS_PATH 对 app 进程永远不生效 —— 所以这里按 v2.x 语义真正置位。
- * task_struct.susfs_task_state 是 SUSFS 补丁通过 ANDROID_KABI_USE(7, u64 ...) 加进来的。
+ * builtin hook/lsm_hook.c 在 zygote setresuid 命中"普通用户 app"时调下面两个置位。
+ * task_struct.susfs_task_state 由 SUSFS 补丁的 ANDROID_KABI_USE(7, u64 ...) 提供。
  */
 void susfs_set_current_proc_no_su(void)
 {
