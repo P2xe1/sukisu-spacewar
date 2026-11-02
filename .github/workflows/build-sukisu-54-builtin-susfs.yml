@@ -25,6 +25,11 @@ on:
         type: choice
         options: ["0", "1"]
         default: "1"
+      susfs_sus_mount:
+        description: "1=开 CONFIG_KSU_SUSFS_SUS_MOUNT（改 fs/namespace.c 的 mnt_id 分配，风险最高）；0=只留 sus_path/sus_kstat/uname/open_redirect"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
 
 env:
   KERNEL_REPO: PixelOS-Devices/android_kernel_nothing_sm7325
@@ -288,7 +293,13 @@ jobs:
           #   builtin 的 Kconfig 只有 KSU / KSU_FEATURE_ADBROOT / KSU_DEBUG / KPM / KSU_SUSFS*，
           #   写不存在的选项会被 olddefconfig 静默丢弃，只会让日志看起来"已生效"。
           #   LLVM_POLLY 必须关（clang-22 Polly ICE，run 41265857877）；DEBUG_INFO 关掉省盘省时。
-          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_OPEN_REDIRECT -d KSU_SUSFS_SUS_MAP -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          # SUS_MOUNT 由 inputs 决定：它把 fs/namespace.c 的 mnt_id 分配整段换掉，
+          # 是这套补丁里最容易把开机搞挂的部分（run 41383500653 刷完直接回 bootloader）。
+          if [ "${{ inputs.susfs_sus_mount }}" = "1" ]; then
+            ./scripts/config --file out/.config -e KSU_SUSFS_SUS_MOUNT
+          else
+            ./scripts/config --file out/.config -d KSU_SUSFS_SUS_MOUNT
+          fi          ./scripts/config --file out/.config -e KSU -d KSU_DEBUG -d KPM -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d LLVM_POLLY -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_OPEN_REDIRECT -d KSU_SUSFS_SUS_MAP -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
           if [ "${{ inputs.drop_synaptics }}" = "1" ]; then
             ./scripts/config --file out/.config -d TOUCHSCREEN_SYNAPTICS_DSX -d TOUCHSCREEN_SYNAPTICS_DSX_I2C -d TOUCHSCREEN_SYNAPTICS_DSX_CORE -d TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE -d TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS -d TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
           fi
@@ -303,7 +314,11 @@ jobs:
           done
           if grep -qx 'CONFIG_KSU_KPROBES_KSUD=y' out/.config; then echo "::error::出现 KSU_KPROBES_KSUD（应仅 main 分支使用）"; exit 1; fi
           grep -qx 'CONFIG_KSU_SUSFS=y' out/.config || { echo "::error::CONFIG_KSU_SUSFS 未打开"; exit 1; }
-          grep -qx 'CONFIG_KSU_SUSFS_SUS_MOUNT=y' out/.config || { echo "::error::SUS_MOUNT 未打开"; exit 1; }
+          if [ "${{ inputs.susfs_sus_mount }}" = "1" ]; then
+            grep -qx 'CONFIG_KSU_SUSFS_SUS_MOUNT=y' out/.config || { echo "::error::SUS_MOUNT 应为开"; exit 1; }
+          else
+            ! grep -qx 'CONFIG_KSU_SUSFS_SUS_MOUNT=y' out/.config || { echo "::error::SUS_MOUNT 应为关"; exit 1; }
+          fi
           if grep -qx 'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y' out/.config; then echo "::error::本树没有 fs/proc/bootconfig.c，该特性必须关闭"; exit 1; fi
           echo "config gates passed"
       - name: Add swap (防 ThinLTO 链接 OOM)
