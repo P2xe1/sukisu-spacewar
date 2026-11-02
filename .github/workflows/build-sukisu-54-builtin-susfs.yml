@@ -210,7 +210,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tools/patch_susfs_for_builtin.py" . "$GITHUB_WORKSPACE/susfs/dispatch/susfs_v2_compat.c"
           echo "--- 入口层检查 ---"
           grep -n "susfs155_add_sus_path\|susfs155_set_uname" include/linux/susfs.h | head -4
-          grep -n "int susfs_add_sus_path(void __user" include/linux/susfs.h
+          grep -n "void susfs_add_sus_path(void __user \*\*" include/linux/susfs.h
           grep -n "supercall/susfs_v2_compat.o" drivers/kernelsu/Makefile
           grep -c "memcpy(&info, user_info" fs/susfs.c
           ! grep -q "copy_from_user(&info, user_info" fs/susfs.c
