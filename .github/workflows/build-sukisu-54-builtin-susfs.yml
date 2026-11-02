@@ -385,9 +385,15 @@ jobs:
           if grep -qx 'CONFIG_LTO_NONE=y' out/.config; then echo "::error::LTO_NONE=y"; exit 1; fi
           if grep -qx 'CONFIG_MODULE_SIG=y' out/.config; then echo "::error::MODULE_SIG=y"; exit 1; fi
           echo "== 6) System.map 必须含 builtin 链路关键符号（证明 hook 真进了内核）=="
+          # 断言只挑"一定被别的 TU 引用"的符号（LTO 会把没人用的外部函数裁掉）：
+          #   susfs_add_sus_path / susfs_show_version  <- supercall/dispatch.c 调用
+          #   susfs_add_sus_type                        <- selinux/sepolicy.c 调用
+          #   susfs155_add_sus_path                     <- susfs_v2_compat.c 调用（v1.5.5 后端）
+          #   susfs_set_current_proc_no_su              <- feature/sucompat.c + hook/lsm_hook.c 调用
           for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read ksu_handle_sys_read ksu_handle_sys_reboot \
                      ksu_handle_faccessat ksu_handle_stat ksu_handle_vfs_fstat ksu_vfs_read_hook \
-                     susfs_sus_path_by_path susfs_sus_kstat susfs_set_uname susfs_run_sus_path_loop path_umount; do
+                     susfs_add_sus_path susfs_show_version susfs_add_sus_type susfs155_add_sus_path \
+                     susfs_set_current_proc_no_su; do
             grep -qw "$sym" out/System.map || { echo "::error::System.map 缺 $sym"; exit 1; }
           done
           echo "builtin 符号齐全"
