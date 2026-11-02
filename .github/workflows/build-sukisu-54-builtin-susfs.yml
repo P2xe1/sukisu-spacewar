@@ -216,29 +216,12 @@ jobs:
           ! grep -q "copy_from_user(&info, user_info" fs/susfs.c
           echo "--- 确认 builtin 自己那份分派还在 ---"
           grep -n "SUSFS_MAGIC" drivers/kernelsu/supercall/dispatch.c
+          echo "--- 确认 sucompat 已切到 const char __user ** 手工 hook 分支 ---"
+          grep -n "KSU_SUSFS_INLINE_FILENAME_HOOK" drivers/kernelsu/feature/sucompat.h drivers/kernelsu/feature/sucompat.c drivers/kernelsu/runtime/ksud.c drivers/kernelsu/hook/lsm_hook.c
 
-      # 5.4 没有 path_umount()（5.9+ 才有），susfs_try_umount 用它做自动卸载 → 空实现。
-      # 注意：susfs_set_batch_sid / susfs_set_current_proc_* / susfs_parse_priority_app_strings
-      # 现在分别由 builtin 的 selinux.c 与我们的 susfs_v2_compat.c 提供，
-      # 这里**不能**再定义，否则重复符号。
-      - name: SUSFS path_umount shim (5.4 lacks 5.9+ API)
-        working-directory: kernel
-        run: |
-          set -euo pipefail
-          test -f drivers/kernelsu/Makefile || { echo "::error::drivers/kernelsu/Makefile 不存在"; exit 1; }
-          test ! -f drivers/kernelsu/Kbuild || { echo "::error::drivers/kernelsu/Kbuild 存在，会屏蔽 Makefile"; exit 1; }
-          cat > drivers/kernelsu/ksu_susfs_compat.c <<'KSUEOF'
-          #include <linux/types.h>
-          #include <linux/errno.h>
-          #include <linux/path.h>
-
-          /* 5.4 没有 path_umount()（5.9+），susfs_try_umount 用它自动卸载模块路径。
-             空实现 = 功能降级，但保证能编能启动（与 main 分支 ksu_54_stubs.c 同做法）。 */
-          int path_umount(struct path *path, int flags) { return -ENOSYS; }
-          KSUEOF
-          echo 'ksu-y += ksu_susfs_compat.o' >> drivers/kernelsu/Makefile
-          grep -q 'ksu-y += ksu_susfs_compat.o' drivers/kernelsu/Makefile
-          tail -4 drivers/kernelsu/Makefile
+      # 注意：drivers/kernelsu/kernel_compat.c:23-52 已经自带了基于 ksys_umount() 的
+      # `__weak int path_umount(struct path *path, int flags)` 真实现！
+      # 绝不能再写一个返回 -ENOSYS 的强符号 path_umount，否则会把 kernel_compat.c 的真实现覆盖掉。
       # ================== 官方文档要求的手工 hook ==================
       # 文档："This branch does not register kprobes. You add calls to its hook entry points in your
       #        kernel source (manual hooks)"，并明确要求"check their exact signatures against the branch"
@@ -281,7 +264,7 @@ jobs:
       - name: Harden KernelSU boot chain (rc-injection logs + kernel-side ksud spawn)
         working-directory: kernel
         run: |
-          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_boot_hooks.py" . --no-umh
+          python3 "$GITHUB_WORKSPACE/tools/patch_ksu_boot_hooks.py" .
           echo "--- 兜底插入点 ---"
           grep -n -B2 -A8 'KSU_BOOT54_UMH' drivers/kernelsu/runtime/ksud.c
       - name: Configure
@@ -408,14 +391,15 @@ jobs:
           #   susfs_set_current_proc_no_su              <- feature/sucompat.c + hook/lsm_hook.c 调用
           for sym in ksu_handle_execveat ksu_handle_execveat_ksud ksu_handle_vfs_read ksu_handle_sys_read ksu_handle_sys_reboot \
                      ksu_handle_faccessat ksu_handle_stat ksu_handle_vfs_fstat ksu_vfs_read_hook \
+                     ksu_sucompat_user_common \
                      susfs_add_sus_path susfs_show_version susfs_add_sus_type susfs155_add_sus_path \
-                     susfs_set_current_proc_no_su; do
+                     susfs_set_current_proc_no_su susfs_set_current_proc_umounted; do
             grep -qw "$sym" out/System.map || { echo "::error::System.map 缺 $sym"; exit 1; }
           done
           echo "builtin 符号齐全"
 
-          echo "== 7) boot 链日志打点确实编进去了（UMH 兜底本版用 --no-umh 关闭，不查）=="
-          for s in KSU_BOOT54_RCLOG; do
+          echo "== 7) boot 链加固标记确实编进去了 =="
+          for s in KSU_BOOT54_UMH KSU_BOOT54_RCLOG; do
             strings "$IMG" | grep -q "$s" || { echo "::error::Image 里没有 $s（patch_ksu_boot_hooks.py 没生效）"; exit 1; }
           done
           echo "boot 链加固标记齐全"

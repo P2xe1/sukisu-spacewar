@@ -174,14 +174,17 @@ def patch_rules_after_policy(root: pathlib.Path, log):
         "        if (!ksu_54_rules_applied) {",
         "            ksu_54_rules_applied = true;",
         "            apply_kernelsu_rules();",
+        "            cache_sid();",
+        "            setup_ksu_cred();",
         "        }",
         "    }",
         "#endif",
     ]
     src = src.replace(anchor, "\n".join(lines), 1)
     ksud.write_text(src, encoding="utf-8", errors="surrogateescape")
-    log.append("OK   runtime/ksud.c: 读 init.rc 处补 apply_kernelsu_rules()")
+    log.append("OK   runtime/ksud.c: 读 init.rc 处补 apply_kernelsu_rules() + cache_sid() + setup_ksu_cred()")
     return 0
+
 
 def patch_rules_simple_body(root: pathlib.Path, log):
     """把 apply_kernelsu_rules() 的 <5.10 分支换成上游 v0.9.5 的写法（RCU + 直接改 policydb）。
@@ -191,6 +194,7 @@ def patch_rules_simple_body(root: pathlib.Path, log):
     没有 write_lock / set_cpus_allowed_ptr / sched_setscheduler 这一套；
     本树 security/selinux/ss/services.c 也确认活策略就是 selinux_state.ss->policydb。
     本机实测：现有带锁版本 apply 后 u:r:su:s0 仍 enforcing，故回到上游写法。
+    同时补上 >=5.10 分支里有的 susfs_set_batch_sid() 调用（上游在 <5.10 分支漏了它）。
     """
     rules = root / "drivers" / "kernelsu" / "selinux" / "rules.c"
     if not rules.is_file():
@@ -217,12 +221,16 @@ def patch_rules_simple_body(root: pathlib.Path, log):
         "    rcu_read_unlock();\n"
         "    smp_mb();\n"
         "    reset_avc_cache();\n"
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "    susfs_set_batch_sid();\n"
+        "#endif\n"
         "#endif"
     )
     src = src[:start] + body + src[end + len(end_marker):]
     rules.write_text(src, encoding="utf-8", errors="surrogateescape")
-    log.append("OK   rules.c: <5.10 分支改为上游 RCU 直接写入")
+    log.append("OK   rules.c: <5.10 分支改为上游 RCU 直接写入 + susfs_set_batch_sid()")
     return 0
+
 
 def main() -> int:
     if len(sys.argv) < 2:
@@ -267,6 +275,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-

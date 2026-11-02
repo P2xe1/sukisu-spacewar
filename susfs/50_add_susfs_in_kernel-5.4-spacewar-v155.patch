@@ -1002,7 +1002,7 @@ index 6b634c0..1bf6ca5 100644
 +		char *pathname = kmalloc(PAGE_SIZE, GFP_KERNEL);
 +		char *dpath;
 +
-+		for (; mnt->mnt_id >= DEFAULT_SUS_MNT_ID; mnt = mnt->mnt_parent) { }
++		for (; mnt->mnt_id >= DEFAULT_SUS_MNT_ID && mnt != mnt->mnt_parent; mnt = mnt->mnt_parent) { }
 +
 +		if (!pathname) {
 +			goto out_seq_printf;
@@ -1294,9 +1294,9 @@ index 4960c69..1e8c828 100644
  
 +	mnt = real_mount(path->mnt);
 +	if (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC)) {
-+		for (; mnt->mnt_id >= DEFAULT_SUS_MNT_ID; mnt = mnt->mnt_parent) {}
++		for (; mnt->mnt_id >= DEFAULT_SUS_MNT_ID && mnt != mnt->mnt_parent; mnt = mnt->mnt_parent) {}
 +	}
-+	error = statfs_by_dentry(mnt->mnt.mnt_root, buf);
++	error = statfs_by_dentry(mnt == real_mount(path->mnt) ? path->dentry : mnt->mnt.mnt_root, buf);
 +	if (!error)
 +		buf->f_flags = calculate_f_flags(&mnt->mnt);
 +	return error;

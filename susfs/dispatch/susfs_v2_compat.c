@@ -156,7 +156,11 @@ static void ks_do_add_sus_path(void __user **user_info)
 		goto out;
 	}
 	strscpy(k.target_pathname, u.target_pathname, sizeof(k.target_pathname));
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	err = susfs155_add_sus_path(&k);
+#else
+	err = KS_NOT_SUP;
+#endif
 out:
 	ks_write_err(arg, offsetof(struct ksud_sus_path, err), err);
 }
@@ -205,10 +209,14 @@ static void ks_do_sus_kstat(void __user **user_info, int mode)
 	k.spoofed_blksize	= (unsigned long)u.spoofed_blksize;
 	k.spoofed_blocks	= (unsigned long long)u.spoofed_blocks;
 
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 	if (mode == KS_KSTAT_UPDATE)
 		err = susfs155_update_sus_kstat(&k);
 	else
 		err = susfs155_add_sus_kstat(&k);
+#else
+	err = KS_NOT_SUP;
+#endif
 
 	ks_write_err(arg, offsetof(struct ksud_kstat, err), err);
 }
@@ -238,9 +246,16 @@ void susfs_set_uname(void __user **user_info)
 
 	memset(&k, 0, sizeof(k));
 	strscpy(k.release, u.release, sizeof(k.release));
-	strscpy(k.version, u.version, sizeof(k.version));
+	if (u.release[0] != '\0' && u.version[0] == '\0')
+		strscpy(k.version, "default", sizeof(k.version));
+	else
+		strscpy(k.version, u.version, sizeof(k.version));
 
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 	err = susfs155_set_uname(&k);
+#else
+	err = KS_NOT_SUP;
+#endif
 	ks_write_err(arg, offsetof(struct ksud_uname, err), err);
 }
 
@@ -252,8 +267,12 @@ void susfs_enable_log(void __user **user_info)
 
 	if (!arg || copy_from_user(&u, arg, sizeof(u)))
 		return;
+#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 	susfs155_set_log(u.enabled ? true : false);
 	ks_write_err(arg, offsetof(struct ksud_log, err), 0);
+#else
+	ks_write_err(arg, offsetof(struct ksud_log, err), KS_NOT_SUP);
+#endif
 }
 
 /* ---------------- open_redirect ---------------- */
@@ -277,7 +296,11 @@ void susfs_add_open_redirect(void __user **user_info)
 	}
 	strscpy(k.target_pathname, u.target_pathname, sizeof(k.target_pathname));
 	strscpy(k.redirected_pathname, u.redirected_pathname, sizeof(k.redirected_pathname));
+#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 	err = susfs155_add_open_redirect(&k);
+#else
+	err = KS_NOT_SUP;
+#endif
 out:
 	ks_write_err(arg, offsetof(struct ksud_open_redirect, err), err);
 }
@@ -399,15 +422,19 @@ void susfs_set_priority_uid_filter(void __user **user_info)
 }
 
 /* ---------------- 进程标记类 ----------------
- * SUS_PATH 的隐藏判定在 fs/readdir.c 里是
- *     if (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) &&
- *         susfs_sus_ino_for_filldir64(ino)) return 0;   // 从 getdents 里抹掉
- * builtin hook/lsm_hook.c 在 zygote setresuid 命中"普通用户 app"时调下面两个置位。
- * task_struct.susfs_task_state 由 SUSFS 补丁的 ANDROID_KABI_USE(7, u64 ...) 提供。
+ * SUS_PATH / SUS_KSTAT / SUS_MOUNT 的隐藏判定在 VFS (dcache.c / namei.c / readdir.c / stat.c / statfs.c) 里是:
+ *     if (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) && ...)
+ * 注意：
+ *   - 绝不能在 susfs_set_current_proc_no_su() 里置位 TASK_STRUCT_NON_ROOT_USER_APP_PROC！
+ *     因为上游 sucompat.c / lsm_hook.c 会对 init 派生的系统守护进程（ueventd/vold/servicemanager/system_server）
+ *     调用 susfs_set_current_proc_no_su()，一旦置上 TASK_STRUCT_NON_ROOT_USER_APP_PROC，且 fork 时原样继承，
+ *     系统守护进程就会被 VFS 判定成普通非 root 用户 App。
+ *   - 只有确定是 zygote 派生的需要卸载的普通用户 App / isolated 进程时，才由
+ *     susfs_set_current_proc_umounted() 置位 TASK_STRUCT_NON_ROOT_USER_APP_PROC。
  */
 void susfs_set_current_proc_no_su(void)
 {
-	current->susfs_task_state |= TASK_STRUCT_NON_ROOT_USER_APP_PROC;
+	/* no-op on v1.5.5 backend: sucompat uses is_su_allowed() via manual hooks */
 }
 
 void susfs_set_current_proc_umounted(void)
