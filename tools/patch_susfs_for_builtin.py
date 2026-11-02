@@ -180,6 +180,32 @@ def main() -> int:
         susfs_h.write_text(hdr, encoding="utf-8", errors="surrogateescape", newline="")
         log.append("OK   susfs.c / susfs.h 已改造")
 
+    # ---- B2) 给 builtin 自己的分派器加调试打点（定位 reboot 通道到底有没有被调用）----
+    disp = root / "drivers" / "kernelsu" / "supercall" / "dispatch.c"
+    if not disp.is_file():
+        print(f"FAIL 找不到 {disp}")
+        return 2
+    dsrc = disp.read_text(encoding="utf-8", errors="surrogateescape")
+    if "KSU_SUSFS_DBG" in dsrc:
+        log.append("SKIP dispatch.c 已带调试打点")
+    else:
+        h = "int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)\n{\n"
+        if dsrc.count(h) != 1:
+            print(f"FAIL dispatch.c 找不到 ksu_handle_sys_reboot 定义（{dsrc.count(h)} 次）")
+            return 1
+        dbg = (
+            '    pr_info("KSU_SUSFS_DBG: sys_reboot magic1=0x%x magic2=0x%x cmd=0x%x uid=%d\\n",\n'
+            '            magic1, (unsigned int)magic2, cmd, current_uid().val);\n'
+        )
+        dsrc = dsrc.replace(h, h + dbg, 1)
+        h2 = "    if (magic2 == SUSFS_MAGIC && current_uid().val == 0) {\n"
+        if dsrc.count(h2) != 1:
+            print(f"FAIL dispatch.c 找不到 SUSFS 分支（{dsrc.count(h2)} 次）")
+            return 1
+        dsrc = dsrc.replace(h2, h2 + '        pr_info("KSU_SUSFS_DBG: susfs branch hit, cmd=0x%x\\n", cmd);\n', 1)
+        disp.write_text(dsrc, encoding="utf-8", errors="surrogateescape", newline="")
+        log.append("OK   dispatch.c 已加 KSU_SUSFS_DBG 打点")
+
     dst_c.write_text(compat_src.read_text(encoding="utf-8"), encoding="utf-8", newline="")
     log.append(f"OK   compat -> {dst_c.relative_to(root)}")
 
